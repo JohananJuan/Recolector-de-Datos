@@ -124,6 +124,552 @@ def comparativa_listwise(
             "eliminada": True,
         })
     return pd.DataFrame(filas)
+=== FILE: D:\Proyectos ML\Recolector de datos\src\analisis\dashboard.py ===
+from __future__ import annotations
+
+import json
+from abc import ABC, abstractmethod
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Callable, Sequence
+
+import numpy as np
+import pandas as pd
+import plotly.express as px
+import plotly.graph_objects as go
+from plotly.offline import get_plotlyjs
+from sklearn.decomposition import PCA
+from sklearn.ensemble import IsolationForest
+from sklearn.manifold import TSNE
+from sklearn.preprocessing import StandardScaler
+
+COLORES = {"carton": "#f9e2af", "papel": "#a6e3a1", "tela": "#89b4fa"}
+COLOR_DEFECTO = "#cba6f7"
+FEATS = ["brillo_medio", "contraste_rms", "varianza_laplaciano",
+         "ruido_estimado", "colorido", "hist_entropia", "saturacion_media",
+         "densidad_bordes", "gradiente_medio", "wb_ratio_rg", "wb_ratio_bg"]
+
+CSS = """
+:root{--bg:#11111b;--card:#181825;--line:#313244;--txt:#cdd6f4;--mut:#a6adc8;--acc:#89b4fa;--bad:#f38ba8}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--txt);font-family:Inter,'Segoe UI',sans-serif}
+header{padding:28px 36px 8px}
+h1{margin:0;font-size:26px;letter-spacing:-.5px}
+header p{margin:4px 0 0;color:var(--mut);font-size:13px}
+nav{position:sticky;top:0;z-index:9;background:rgba(17,17,27,.85);backdrop-filter:blur(8px);
+    padding:10px 36px;border-bottom:1px solid var(--line);display:flex;gap:8px}
+nav a{color:var(--mut);text-decoration:none;font-size:13px;padding:6px 14px;border-radius:20px;
+      background:var(--card);border:1px solid var(--line);transition:.15s}
+nav a:hover{color:#11111b;background:var(--acc)}
+main{padding:20px 36px 48px}
+h2{font-size:15px;font-weight:600;color:var(--acc);text-transform:uppercase;letter-spacing:1.5px;margin:34px 0 14px}
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:14px}
+.kpi{background:linear-gradient(145deg,#1e1e2e,#181825);border:1px solid var(--line);border-radius:14px;padding:16px 18px}
+.kpi small{color:var(--mut);font-size:11px;text-transform:uppercase;letter-spacing:1px}
+.kpi b{display:block;font-size:28px;margin-top:6px}
+.kpi span{font-size:11px;color:var(--mut)}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(420px,1fr));gap:16px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:6px 10px;overflow:hidden}
+.wide{grid-column:1/-1}
+.gal{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:12px;padding:12px}
+.it{background:#1e1e2e;border:1px solid var(--line);border-radius:10px;overflow:hidden;font-size:11px}
+.it img{width:100%;height:130px;object-fit:cover;display:block}
+.it div{padding:8px 10px;color:var(--mut)}
+.it b{color:var(--bad)}
+.tbl{width:100%;border-collapse:collapse;font-size:12px}
+.tbl th{position:sticky;top:0;background:#313244;text-align:left;padding:8px 10px}
+.tbl td{padding:6px 10px;border-bottom:1px solid var(--line)}
+.tbl tr:hover td{background:#1e1e2e}
+.scroll{max-height:420px;overflow:auto;padding:6px}
+"""
+
+@dataclass
+class Contexto:
+    df: pd.DataFrame
+    X: np.ndarray
+    Z: pd.DataFrame
+    feats: list[str]
+    raiz: Path
+    reporte_json: Path | None = None
+
+    def tiene(self, *cols: str) -> bool:
+        return all(c in self.df.columns and self.df[c].notna().any() for c in cols)
+
+class DetectorAnomalias:
+    def __init__(self, contaminacion: float = 0.03, semilla: int = 42):
+        self._c = contaminacion
+        self._seed = semilla
+
+    def aplicar(self, df: pd.DataFrame, X: np.ndarray) -> pd.DataFrame:
+        salida = df.copy()
+        if len(salida) < 10 or X.shape[1] == 0:
+            salida["_anom"] = 0.0
+            salida["anomalia"] = False
+            return salida
+        iso = IsolationForest(contamination=self._c, random_state=self._seed).fit(X)
+        salida["_anom"] = -iso.score_samples(X)
+        salida["anomalia"] = salida["_anom"] >= salida["_anom"].quantile(1 - self._c)
+        return salida
+
+def preparar_contexto(df: pd.DataFrame, raiz: Path, reporte_json: Path | None,
+                      detector: DetectorAnomalias) -> Contexto:
+    df = df.reset_index(drop=True)
+    feats = [c for c in FEATS if c in df and df[c].notna().any()]
+    if feats:
+        X = StandardScaler().fit_transform(df[feats].fillna(df[feats].median()))
+    else:
+        X = np.zeros((len(df), 0))
+    df = detector.aplicar(df, X)
+    return Contexto(df, X, pd.DataFrame(X, columns=feats), feats,
+                    Path(raiz), reporte_json)
+
+def _fig_html(fig, titulo: str, alto: int = 360) -> str:
+    fig.update_layout(
+        template="plotly_dark", height=alto,
+        title=dict(text=titulo, x=0.02, font=dict(size=14)),
+        paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+        margin=dict(l=40, r=20, t=50, b=40), font=dict(color="#cdd6f4"),
+        legend=dict(orientation="h", y=-0.2),
+    )
+    fig.update_xaxes(gridcolor="#313244")
+    fig.update_yaxes(gridcolor="#313244")
+    return fig.to_html(full_html=False, include_plotlyjs=False,
+                       config={"displayModeBar": False, "responsive": True})
+
+def _card(html: str, ancho: bool = False) -> str:
+    return f'<div class="card{" wide" if ancho else ""}">{html}</div>'
+
+def _kpi(label: str, valor, sub: str = "") -> str:
+    return (f'<div class="kpi"><small>{label}</small>'
+            f'<b>{valor}</b><span>{sub}</span></div>')
+
+class Componente(ABC):
+    @abstractmethod
+    def render(self, ctx: Contexto) -> str | None: ...
+
+class KpiImagenes(Componente):
+    def render(self, ctx):
+        return _kpi("ImÃ¡genes", len(ctx.df), f'{ctx.df["clase"].nunique()} clases')
+
+class KpiAnomalias(Componente):
+    def render(self, ctx):
+        return _kpi("AnomalÃ­as", int(ctx.df["anomalia"].sum()), "IsolationForest 3%")
+
+class KpiMedia(Componente):
+    def __init__(self, col: str, etiqueta: str, sub: str, fmt: str = "{:.0f}"):
+        self._col, self._et, self._sub, self._fmt = col, etiqueta, sub, fmt
+
+    def render(self, ctx):
+        if not ctx.tiene(self._col):
+            return None
+        return _kpi(self._et, self._fmt.format(ctx.df[self._col].mean()), self._sub)
+
+class KpiExactitud(Componente):
+    def render(self, ctx):
+        if not ctx.reporte_json or not Path(ctx.reporte_json).exists():
+            return None
+        datos = json.loads(Path(ctx.reporte_json).read_text("utf-8"))
+        acc = datos["metricas"]["exactitud_test"]
+        return _kpi("Exactitud test", f"{acc * 100:.1f}%", "Ãºltimo entrenamiento")
+
+class GraficoDona(Componente):
+    def render(self, ctx):
+        vc = ctx.df["clase"].value_counts()
+        fig = go.Figure(go.Pie(
+            labels=vc.index, values=vc.values, hole=.6,
+            marker=dict(colors=[COLORES.get(c, COLOR_DEFECTO) for c in vc.index])))
+        return _card(_fig_html(fig, "DistribuciÃ³n por clase"))
+
+class GraficoHistograma(Componente):
+    def __init__(self, col: str, log_x: bool = False):
+        self._col, self._log = col, log_x
+
+    def render(self, ctx):
+        if not ctx.tiene(self._col):
+            return None
+        fig = px.histogram(ctx.df, x=self._col, color="clase", nbins=40,
+                           barmode="overlay", opacity=.65,
+                           color_discrete_map=COLORES, log_x=self._log)
+        return _card(_fig_html(fig, f"Histograma Â· {self._col}"))
+
+class GraficoDispersion(Componente):
+    def __init__(self, x: str, y: str):
+        self._x, self._y = x, y
+
+    def render(self, ctx):
+        if not ctx.tiene(self._x, self._y):
+            return None
+        fig = px.scatter(ctx.df, x=self._x, y=self._y, color="clase",
+                         hover_data=["archivo"], color_discrete_map=COLORES,
+                         opacity=.75)
+        return _card(_fig_html(fig, f"DispersiÃ³n Â· {self._x} vs {self._y}"))
+
+class GraficoCorrelacion(Componente):
+    def render(self, ctx):
+        if len(ctx.feats) < 3:
+            return None
+        fig = px.imshow(ctx.df[ctx.feats].corr(), color_continuous_scale="RdBu_r",
+                        zmin=-1, zmax=1, text_auto=".2f", aspect="auto")
+        return _card(_fig_html(fig, "Mapa de calor Â· correlaciÃ³n", 440), ancho=True)
+
+class GraficoEmbedding(Componente):
+    def __init__(self, maximo: int = 2000):
+        self._max = maximo
+
+    def render(self, ctx):
+        if len(ctx.df) < 12 or len(ctx.feats) < 2:
+            return None
+        idx = ctx.df.sample(min(len(ctx.df), self._max), random_state=0).index
+        emb = TSNE(2, init="pca", random_state=0,
+                   perplexity=min(30, (len(idx) - 1) / 3)).fit_transform(ctx.X[idx])
+        e = ctx.df.loc[idx, ["clase", "archivo", "anomalia"]].copy()
+        e["x"], e["y"] = emb[:, 0], emb[:, 1]
+        fig = px.scatter(e, x="x", y="y", color="clase", symbol="anomalia",
+                         hover_data=["archivo"], color_discrete_map=COLORES,
+                         symbol_map={False: "circle", True: "x"})
+        return _card(_fig_html(fig, "Embedding t-SNE de caracterÃ­sticas", 440),
+                     ancho=True)
+
+class GraficoSerieTemporal(Componente):
+    def render(self, ctx):
+        if not ctx.tiene("fecha_captura"):
+            return None
+        df = ctx.df.assign(
+            fecha=pd.to_datetime(ctx.df["fecha_captura"], errors="coerce").dt.date)
+        s = (df.dropna(subset=["fecha"]).groupby(["fecha", "clase"])
+               .size().reset_index(name="n"))
+        if s.empty:
+            return None
+        fig = px.bar(s, x="fecha", y="n", color="clase", color_discrete_map=COLORES)
+        return _card(_fig_html(fig, "Serie temporal Â· imÃ¡genes por dÃ­a"), ancho=True)
+
+class GraficoViolin(Componente):
+    def __init__(self, col: str):
+        self._col = col
+
+    def render(self, ctx):
+        if not ctx.tiene(self._col):
+            return None
+        fig = px.violin(ctx.df, x="clase", y=self._col, color="clase", box=True,
+                        points="outliers", color_discrete_map=COLORES)
+        return _card(_fig_html(fig, f"DistribuciÃ³n (violÃ­n) Â· {self._col}"))
+
+class GraficoMatrizDispersion(Componente):
+    def render(self, ctx):
+        cols = [c for c in ("brillo_medio", "contraste_rms", "varianza_laplaciano",
+                            "colorido") if c in ctx.feats]
+        if len(cols) < 3:
+            return None
+        fig = px.scatter_matrix(ctx.df, dimensions=cols, color="clase",
+                                color_discrete_map=COLORES, opacity=.6)
+        fig.update_traces(diagonal_visible=False, marker=dict(size=3))
+        return _card(_fig_html(fig, "Matriz de dispersiÃ³n", 560), ancho=True)
+
+class HeatmapPerfilClase(Componente):
+    def render(self, ctx):
+        if len(ctx.feats) < 3:
+            return None
+        z = ctx.Z.assign(clase=ctx.df["clase"].values).groupby("clase").mean()
+        fig = px.imshow(z, color_continuous_scale="RdBu_r", zmin=-2, zmax=2,
+                        text_auto=".2f", aspect="auto")
+        return _card(_fig_html(fig, "Mapa de calor Â· perfil por clase (z-score)", 360),
+                     ancho=True)
+
+class HeatmapSesiones(Componente):
+    def render(self, ctx):
+        if not ctx.tiene("sesion"):
+            return None
+        d = ctx.df.dropna(subset=["sesion"])
+        top = d["sesion"].value_counts().head(20).index
+        tabla = (d[d["sesion"].isin(top)]
+                 .groupby(["clase", "sesion"]).size().unstack(fill_value=0))
+        if tabla.empty:
+            return None
+        tabla.columns = [str(c)[-15:] for c in tabla.columns]
+        fig = px.imshow(tabla, color_continuous_scale="Viridis", aspect="auto")
+        return _card(_fig_html(fig, "Mapa de calor Â· imÃ¡genes por clase y sesiÃ³n", 340),
+                     ancho=True)
+
+class GraficoPCA(Componente):
+    def render(self, ctx):
+        if len(ctx.df) < 5 or len(ctx.feats) < 3:
+            return None
+        p = PCA(2, random_state=0)
+        emb = p.fit_transform(ctx.X)
+        e = ctx.df[["clase", "archivo", "anomalia"]].copy()
+        e["PC1"], e["PC2"] = emb[:, 0], emb[:, 1]
+        var = p.explained_variance_ratio_.sum() * 100
+        fig = px.scatter(e, x="PC1", y="PC2", color="clase", symbol="anomalia",
+                         hover_data=["archivo"], color_discrete_map=COLORES,
+                         symbol_map={False: "circle", True: "x"}, opacity=.7)
+        return _card(_fig_html(fig, f"Embedding PCA ({var:.0f}% varianza)", 420))
+
+class GraficoSerieMetrica(Componente):
+    def __init__(self, col: str):
+        self._col = col
+
+    def render(self, ctx):
+        if not ctx.tiene("fecha_captura", self._col):
+            return None
+        hora = ctx.df["hora_captura"].astype(str) if "hora_captura" in ctx.df \
+            else "00:00:00"
+        t = pd.to_datetime(ctx.df["fecha_captura"].astype(str) + " " + hora,
+                           errors="coerce")
+        d = ctx.df.assign(t=t).dropna(subset=["t"]).sort_values("t")
+        if len(d) < 3:
+            return None
+        x = d["t"] if d["t"].nunique() >= 3 else list(range(len(d)))
+        d["mm"] = d[self._col].rolling(max(3, len(d) // 30), min_periods=1).mean()
+        fig = go.Figure()
+        fig.add_trace(go.Scattergl(x=x, y=d[self._col], mode="markers", name="valor",
+                                   marker=dict(size=4, color="#89b4fa", opacity=.35)))
+        fig.add_trace(go.Scatter(x=x, y=d["mm"], mode="lines", name="media mÃ³vil",
+                                 line=dict(color="#f9e2af", width=2)))
+        return _card(_fig_html(fig, f"Serie temporal Â· {self._col}"))
+
+class GraficoOutliersIQR(Componente):
+    def render(self, ctx):
+        datos = {}
+        for c in ctx.feats:
+            s = ctx.df[c].dropna()
+            q1, q3 = s.quantile(.25), s.quantile(.75)
+            i = q3 - q1
+            datos[c] = int(((s < q1 - 1.5 * i) | (s > q3 + 1.5 * i)).sum())
+        if not datos:
+            return None
+        s = pd.Series(datos).sort_values()
+        fig = go.Figure(go.Bar(x=s.values, y=s.index, orientation="h",
+                               marker=dict(color="#f38ba8")))
+        return _card(_fig_html(fig, "AnomalÃ­as Â· outliers IQR por caracterÃ­stica", 400))
+
+class HistogramaAnomalia(Componente):
+    def render(self, ctx):
+        if not ctx.feats:
+            return None
+        fig = px.histogram(ctx.df, x="_anom", color="clase", nbins=40,
+                           barmode="overlay", opacity=.65, color_discrete_map=COLORES)
+        sel = ctx.df.loc[ctx.df["anomalia"], "_anom"]
+        if len(sel):
+            fig.add_vline(x=sel.min(), line_dash="dash", line_color="#f38ba8",
+                          annotation_text="umbral")
+        return _card(_fig_html(fig, "Puntaje de anomalÃ­a (IsolationForest)"))
+
+class GraficoRadar(Componente):
+    def render(self, ctx):
+        if len(ctx.feats) < 3:
+            return None
+        m = ctx.df.groupby("clase")[ctx.feats].mean()
+        m = (m - m.min()) / (m.max() - m.min() + 1e-9)
+        fig = go.Figure()
+        for c in m.index:
+            fig.add_trace(go.Scatterpolar(
+                r=list(m.loc[c]) + [m.loc[c].iloc[0]],
+                theta=ctx.feats + [ctx.feats[0]], name=c, fill="toself",
+                line=dict(color=COLORES.get(c, COLOR_DEFECTO)), opacity=.6))
+        fig.update_layout(polar=dict(bgcolor="rgba(0,0,0,0)"))
+        return _card(_fig_html(fig, "Perfil caracterÃ­stico por clase", 440))
+
+class GraficoCaja(Componente):
+    def __init__(self, col: str):
+        self._col = col
+
+    def render(self, ctx):
+        if not ctx.tiene(self._col):
+            return None
+        fig = px.box(ctx.df, x="clase", y=self._col, color="clase",
+                     color_discrete_map=COLORES)
+        return _card(_fig_html(fig, f"{self._col} por clase (outliers visibles)", 440))
+
+class GaleriaAnomalias(Componente):
+    def __init__(self, n: int = 12):
+        self._n = n
+
+    def render(self, ctx):
+        if not ctx.feats:
+            return None
+        items = []
+        for i, fila in ctx.df.nlargest(self._n, "_anom").iterrows():
+            p = Path(fila["ruta"])
+            p = p if p.is_absolute() else ctx.raiz / p
+            if not p.exists():
+                continue
+            motivo = ctx.Z.loc[i].abs().idxmax()
+            items.append(
+                f'<div class="it"><img src="{p.as_uri()}"><div>{fila["clase"]} Â· '
+                f'<b>{motivo}</b> z={ctx.Z.loc[i, motivo]:.1f}</div></div>')
+        if not items:
+            return None
+        return ('<div class="card wide"><h3 style="margin:12px 14px 0;font-size:14px">'
+                f'ImÃ¡genes mÃ¡s anÃ³malas</h3><div class="gal">{"".join(items)}</div></div>')
+
+class TablaAnomalias(Componente):
+    def __init__(self, n: int = 15):
+        self._n = n
+
+    def render(self, ctx):
+        if not ctx.feats:
+            return None
+        top = ctx.df.nlargest(self._n, "_anom").copy()
+        top["motivo"] = [ctx.Z.loc[i].abs().idxmax() for i in top.index]
+        top["z"] = [ctx.Z.loc[i, m] for i, m in zip(top.index, top["motivo"])]
+        cols = [c for c in ("archivo", "clase", "motivo", "z", "_anom") if c in top]
+        t = top[cols].rename(columns={"_anom": "score"}).to_html(
+            index=False, classes="tbl", border=0, float_format=lambda v: f"{v:.2f}")
+        return _card(f'<h3 style="margin:12px 14px 0;font-size:14px">'
+                     f'Top anomalÃ­as (candidatas a revisar)</h3>'
+                     f'<div class="scroll">{t}</div>', ancho=True)
+
+class TablaOrganizada(Componente):
+    def __init__(self, filas: int = 300):
+        self._filas = filas
+
+    def render(self, ctx):
+        cols = [c for c in ("archivo", "clase", "sesion", "fuente", *ctx.feats[:5])
+                if c in ctx.df]
+        tabla = ctx.df[cols].head(self._filas).to_html(
+            index=False, classes="tbl", border=0,
+            float_format=lambda v: f"{v:.2f}")
+        return _card(f'<div class="scroll">{tabla}</div>', ancho=True)
+
+@dataclass
+class Seccion:
+    id: str
+    titulo: str
+    componentes: Sequence[Componente]
+
+class EscritorDashboard(ABC):
+    @abstractmethod
+    def escribir(self, html: str, destino: Path) -> Path: ...
+
+class EscritorHtmlLocal(EscritorDashboard):
+    def escribir(self, html: str, destino: Path) -> Path:
+        destino.mkdir(parents=True, exist_ok=True)
+        js = destino / "plotly.min.js"
+        if not js.exists():
+            js.write_text(get_plotlyjs(), encoding="utf-8")
+        salida = destino / "dashboard.html"
+        salida.write_text(html, encoding="utf-8")
+        return salida
+
+class ConstructorDashboard:
+    def __init__(self, kpis: Sequence[Componente], secciones: Sequence[Seccion],
+                 escritor: EscritorDashboard,
+                 detector: DetectorAnomalias | None = None,
+                 log: Callable[[str], None] = print):
+        self._kpis = kpis
+        self._secciones = secciones
+        self._escritor = escritor
+        self._detector = detector or DetectorAnomalias()
+        self._log = log
+
+    def construir(self, df: pd.DataFrame, raiz: Path, destino: Path,
+                  reporte_json: Path | None = None) -> Path:
+        ctx = preparar_contexto(df, raiz, reporte_json, self._detector)
+        html = self._pagina(ctx)
+        return self._escritor.escribir(html, Path(destino))
+
+    def _seguro(self, comp: Componente, ctx: Contexto) -> str | None:
+        try:
+            return comp.render(ctx)
+        except Exception as e:
+            self._log(f"[dashboard] {type(comp).__name__}: {e}")
+            return None
+
+    def _bloque(self, seccion: Seccion, ctx: Contexto) -> str:
+        partes = [h for c in seccion.componentes if (h := self._seguro(c, ctx))]
+        if not partes:
+            return ""
+        return (f'<h2 id="{seccion.id}">{seccion.titulo}</h2>'
+                f'<div class="grid">{"".join(partes)}</div>')
+
+    def _pagina(self, ctx: Contexto) -> str:
+        kpis = "".join(h for c in self._kpis if (h := self._seguro(c, ctx)))
+        nav = "".join(f'<a href="#{s.id}">{s.titulo}</a>' for s in self._secciones)
+        cuerpo = "".join(self._bloque(s, ctx) for s in self._secciones)
+        return f"""<!doctype html><html><head><meta charset="utf-8">
+<script>(function(){{var o=CSSStyleSheet.prototype.insertRule;
+CSSStyleSheet.prototype.insertRule=function(r,i){{try{{return o.call(this,r,i)}}catch(e){{return 0}}}}}})();</script>
+<script src="plotly.min.js"></script><style>{CSS}</style></head><body>
+<header><h1>Waste Vision Â· Dashboard</h1>
+<p>Generado {datetime.now():%d/%m/%Y %H:%M} Â· anÃ¡lisis exploratorio del dataset</p></header>
+<nav>{nav}</nav>
+<main><div class="kpis">{kpis}</div>{cuerpo}</main></body></html>"""
+
+def dashboard_por_defecto() -> ConstructorDashboard:
+    kpis = [
+        KpiImagenes(), KpiAnomalias(),
+        KpiMedia("varianza_laplaciano", "Nitidez media", "var. Laplaciano"),
+        KpiMedia("brillo_medio", "Brillo medio", "0â€“255"),
+        KpiExactitud(),
+    ]
+    secciones = [
+        Seccion("a", "4.1 ExploraciÃ³n", [
+            GraficoDona(),
+            GraficoHistograma("brillo_medio"),
+            GraficoHistograma("varianza_laplaciano", log_x=True),
+            GraficoHistograma("ruido_estimado"),
+            GraficoHistograma("colorido"),
+            GraficoViolin("contraste_rms"),
+            GraficoDispersion("brillo_medio", "ruido_estimado"),
+            GraficoDispersion("varianza_laplaciano", "densidad_bordes"),
+            GraficoMatrizDispersion(),
+            GraficoCorrelacion(),
+            HeatmapPerfilClase(),
+            HeatmapSesiones(),
+            GraficoPCA(),
+            GraficoEmbedding(),
+            GraficoSerieTemporal(),
+            GraficoSerieMetrica("brillo_medio"),
+            GraficoSerieMetrica("varianza_laplaciano"),
+        ]),
+        Seccion("b", "4.2 Patrones y anomalÃ­as", [
+            GraficoRadar(), GraficoCaja("colorido"),
+            GraficoOutliersIQR(), HistogramaAnomalia(),
+            GaleriaAnomalias(), TablaAnomalias(),
+        ]),
+        Seccion("c", "4.3 Datos organizados", [TablaOrganizada()]),
+    ]
+    return ConstructorDashboard(kpis, secciones, EscritorHtmlLocal())
+
+def construir_dashboard(df: pd.DataFrame, raiz: Path, destino: Path,
+                        reporte_json: Path | None = None) -> Path:
+    return dashboard_por_defecto().construir(df, raiz, destino, reporte_json)
+
+class GeneradorCorpus:
+    COLUMNAS = ("archivo", "clase", "ruta", "sesion", "fuente", "licencia",
+                "origen", "consentimiento")
+
+    def __init__(self, version: str = "1.0.0"):
+        self._version = version
+
+    def generar(self, df: pd.DataFrame, destino: Path) -> Path:
+        destino = Path(destino)
+        destino.mkdir(parents=True, exist_ok=True)
+        cols = [c for c in (*self.COLUMNAS, *FEATS) if c in df]
+        df[cols].to_csv(destino / "corpus.csv", index=False, encoding="utf-8")
+        manifest = self._manifest(df, cols)
+        (destino / "manifest.json").write_text(
+            json.dumps(manifest, indent=2, ensure_ascii=False), "utf-8")
+        (destino / "DATA_CARD.md").write_text(self._ficha(df, manifest), "utf-8")
+        return destino
+
+    def _manifest(self, df: pd.DataFrame, cols: list[str]) -> dict:
+        return {"version": self._version,
+                "generado": datetime.now().isoformat(timespec="seconds"),
+                "n_imagenes": len(df),
+                "clases": df["clase"].value_counts().to_dict(),
+                "columnas": cols}
+
+    def _ficha(self, df: pd.DataFrame, manifest: dict) -> str:
+        fuentes = df["fuente"].dropna().unique().tolist() if "fuente" in df else "â€”"
+        stats = df[[c for c in FEATS if c in df]].describe().round(3).to_string()
+        return (f"# Corpus de residuos v{self._version}\n\n"
+                f"- ImÃ¡genes: {len(df)}\n- Clases: {manifest['clases']}\n"
+                f"- Fuentes: {fuentes}\n\n## EstadÃ­sticos\n```\n{stats}\n```\n")
+
+def generar_corpus(df: pd.DataFrame, destino: Path, version: str = "1.0.0") -> Path:
+    return GeneradorCorpus(version).generar(df, destino)
 === FILE: D:\Proyectos ML\Recolector de datos\src\analisis\estadisticas.py ===
 from __future__ import annotations
 import pandas as pd
@@ -1699,6 +2245,7 @@ class ControladorCaptura:
         self._captura = ServicioCaptura(
             self._repo, METADATA_CAPTURAS, camara="webcam_0"
         )
+        self._modelo_preferido = modelo_preferido
         self._clasificacion = ServicioClasificacion(
             crear_clasificador(modelo_preferido)
         )
@@ -1723,6 +2270,16 @@ class ControladorCaptura:
         self._clasificacion.reset()
 
     def tiene_modelo(self) -> bool:
+        return self._clasificacion.tiene_modelo
+
+    def recargar_modelo(self, modelo: Optional[str] = None) -> bool:
+        if modelo:
+            self._modelo_preferido = modelo
+        self._clasificacion = ServicioClasificacion(
+            crear_clasificador(self._modelo_preferido)
+        )
+        print(f"[CTRL] recargar_modelo({self._modelo_preferido!r}) â†’ "
+              f"{self._clasificacion.tiene_modelo}")
         return self._clasificacion.tiene_modelo
 
     def habilitar_auto(
@@ -1794,6 +2351,65 @@ class ControladorCaptura:
     @property
     def directorio(self) -> Path:
         return CAPTURAS_DIR
+=== FILE: D:\Proyectos ML\Recolector de datos\src\controladores\controlador_entrenamiento.py ===
+from __future__ import annotations
+
+import threading
+from typing import Callable, Optional
+
+from entrenamiento.servicio_entrenamiento import (
+    ServicioEntrenamiento, crear_servicio,
+)
+from entrenamiento.tipos import (
+    ConfigEntrenamiento, Reporte, ResultadoEntrenamiento,
+)
+
+
+class ControladorEntrenamiento:
+    def __init__(
+        self,
+        servicio: Optional[ServicioEntrenamiento] = None,
+        al_instalar_modelo: Optional[Callable[[str], bool]] = None,
+    ):
+        self._servicio = servicio or crear_servicio()
+        self._al_instalar = al_instalar_modelo
+        self._cancelar = threading.Event()
+
+    def fuentes(self) -> dict[str, str]:
+        return {k: f.etiqueta for k, f in self._servicio.fuentes.items()}
+
+    def modelos(self) -> dict[str, str]:
+        return {k: e.etiqueta for k, e in self._servicio.entrenadores.items()}
+
+    def parametros_de(self, clave: str) -> frozenset[str]:
+        return self._servicio.entrenadores[clave].parametros
+
+    def config_por_defecto(self) -> ConfigEntrenamiento:
+        return ConfigEntrenamiento()
+
+    # -- ejecuciÃ³n -----------------------------------------------------
+    def ejecutar(
+        self,
+        cfg: ConfigEntrenamiento,
+        al_log: Callable[..., None],
+        al_progreso: Callable[[float, str], None],
+    ) -> ResultadoEntrenamiento:
+        self._cancelar.clear()
+        reporte = Reporte(
+            log=al_log, progreso=al_progreso, cancelado=self._cancelar.is_set)
+        return self._servicio.ejecutar(cfg, reporte)
+
+    def cancelar(self) -> None:
+        self._cancelar.set()
+
+    # -- integraciÃ³n con la captura ------------------------------------
+    def aplicar_resultado(self, resultado: ResultadoEntrenamiento) -> bool:
+        if not resultado.instalado:
+            return False
+        return self.recargar_modelo(resultado.modelo)
+
+    def recargar_modelo(self, clave: str) -> bool:
+        return bool(self._al_instalar(clave)) if self._al_instalar else False
 === FILE: D:\Proyectos ML\Recolector de datos\src\controladores\controlador_preprocesamiento.py ===
 from __future__ import annotations
 
@@ -1837,8 +2453,8 @@ class ControladorPreprocesamiento:
 
     def cargar_carpeta(self, raiz: Path) -> int:
         raiz = Path(raiz)
-        self._df_original = (
-            ServicioExtraccionCaracteristicas().extraer_con_metadata(raiz)
+        self._df_original = ServicioExtraccionCaracteristicas().extraer_con_metadata(
+            raiz
         )
         self._raiz = raiz
         return len(self._df_original)
@@ -1861,8 +2477,10 @@ class ControladorPreprocesamiento:
 
     def _pipeline(self, config: list[ConfigEtapa]) -> PipelinePreprocesamiento:
         return PipelinePreprocesamiento(
-            fabrica=registro_etapas, config=config,
-            on_log=self._on_log, on_progreso=self._on_progreso,
+            fabrica=registro_etapas,
+            config=config,
+            on_log=self._on_log,
+            on_progreso=self._on_progreso,
             raiz=self._raiz,
         )
 
@@ -1873,20 +2491,24 @@ class ControladorPreprocesamiento:
     def ejecutar_solo(self, clave: str) -> ResultadoEtapa:
         self._exigir_datos()
         try:
-            return self._pipeline([self._config[clave]]).ejecutar_solo(
-                clave, self._df_original.copy()
-            )
+            df_copia = self._df_original.copy(deep=True)
+            return self._pipeline([self._config[clave]]).ejecutar_solo(clave, df_copia)
         except Exception as e:
             cls = registro_etapas[clave]
             return ResultadoEtapa(
-                nombre=cls.nombre, tema=cls.tema, df=self._df_original,
-                ok=False, error=str(e), mensaje=f"Error: {e}",
+                nombre=cls.nombre,
+                tema=cls.tema,
+                df=self._df_original,
+                ok=False,
+                error=str(e),
+                mensaje=f"Error: {e}",
             )
 
     def ejecutar_todo(self) -> list[tuple[str, ResultadoEtapa]]:
         self._exigir_datos()
         activas = [c for c in self._config.values() if c.activa]
-        resultados = self._pipeline(activas).ejecutar(self._df_original.copy())
+        df_copia = self._df_original.copy(deep=True)
+        resultados = self._pipeline(activas).ejecutar(df_copia)
         return list(zip((c.clave for c in activas), resultados))
 === FILE: D:\Proyectos ML\Recolector de datos\src\controladores\controlador_splits.py ===
 import io
@@ -1965,30 +2587,38 @@ class CaracteristicasImagen:
     tamano_bytes: int
     formato: str
     # --- Color (RGB + HSV + LAB) ---
-    r_media: float; g_media: float; b_media: float
-    r_std: float;   g_std: float;   b_std: float
-    h_media: float; s_media: float; v_media: float
-    l_media: float; a_media: float; b_lab_media: float
+    r_media: float
+    g_media: float
+    b_media: float
+    r_std: float
+    g_std: float
+    b_std: float
+    h_media: float
+    s_media: float
+    v_media: float
+    l_media: float
+    a_media: float
+    b_lab_media: float
     # --- IluminaciÃ³n ---
     brillo_medio: float
     brillo_std: float
-    contraste_rms: float        
-    rango_dinamico: float         
+    contraste_rms: float
+    rango_dinamico: float
     # --- Nitidez / ruido ---
-    varianza_laplaciano: float    
-    ruido_estimado: float         
+    varianza_laplaciano: float
+    ruido_estimado: float
     # --- Histograma ---
     hist_entropia: float
     hist_uniformidad: float
     hist_sesgo: float
     hist_curtosis: float
     # --- Bordes / textura ---
-    densidad_bordes: float        
+    densidad_bordes: float
     gradiente_medio: float
     # --- Balance de blancos ---
     wb_ratio_rg: float
     wb_ratio_bg: float
-    # --- Colorido 
+    # --- Colorido
     colorido: float
     # --- Dominancia cromÃ¡tica ---
     color_dominante_hex: str
@@ -2042,8 +2672,8 @@ def extraer_caracteristicas(ruta: Path) -> CaracteristicasImagen | None:
     valores = np.arange(256)
     media_h = float((p * valores).sum())
     std_h = float(np.sqrt((p * (valores - media_h) ** 2).sum()))
-    sesgo_h = float((p * (valores - media_h) ** 3).sum() / (std_h ** 3 + 1e-12))
-    curtosis_h = float((p * (valores - media_h) ** 4).sum() / (std_h ** 4 + 1e-12))
+    sesgo_h = float((p * (valores - media_h) ** 3).sum() / (std_h**3 + 1e-12))
+    curtosis_h = float((p * (valores - media_h) ** 4).sum() / (std_h**4 + 1e-12))
 
     # Bordes
     canny = cv2.Canny(gris, 100, 200)
@@ -2065,7 +2695,7 @@ def extraer_caracteristicas(ruta: Path) -> CaracteristicasImagen | None:
     wb_rg = r_mean / g_mean
     wb_bg = b_mean / g_mean
 
-    # Color dominante 
+    # Color dominante
     pequena = cv2.resize(img, (64, 64), interpolation=cv2.INTER_AREA)
     cuant = (pequena // 32).reshape(-1, 3)
     codigos = cuant[:, 0] * 64 + cuant[:, 1] * 8 + cuant[:, 2]
@@ -2074,21 +2704,37 @@ def extraer_caracteristicas(ruta: Path) -> CaracteristicasImagen | None:
     dom_hex = f"#{cr*32:02x}{cg*32:02x}{cb*32:02x}"
 
     return CaracteristicasImagen(
-        ancho=ancho, alto=alto, canales=canales,
+        ancho=ancho,
+        alto=alto,
+        canales=canales,
         tamano_bytes=ruta.stat().st_size,
         formato=ruta.suffix.lower().lstrip("."),
-        r_media=float(r.mean()), g_media=g_mean, b_media=b_mean,
-        r_std=float(r.std()), g_std=float(g.std()), b_std=float(b.std()),
-        h_media=float(h.mean()), s_media=float(s.mean()), v_media=float(v.mean()),
-        l_media=float(l.mean()), a_media=float(a.mean()), b_lab_media=float(bb.mean()),
-        brillo_medio=brillo, brillo_std=contraste,
-        contraste_rms=contraste, rango_dinamico=rango_din,
-        varianza_laplaciano=var_lap, ruido_estimado=ruido,
+        r_media=float(r.mean()),
+        g_media=g_mean,
+        b_media=b_mean,
+        r_std=float(r.std()),
+        g_std=float(g.std()),
+        b_std=float(b.std()),
+        h_media=float(h.mean()),
+        s_media=float(s.mean()),
+        v_media=float(v.mean()),
+        l_media=float(l.mean()),
+        a_media=float(a.mean()),
+        b_lab_media=float(bb.mean()),
+        brillo_medio=brillo,
+        brillo_std=contraste,
+        contraste_rms=contraste,
+        rango_dinamico=rango_din,
+        varianza_laplaciano=var_lap,
+        ruido_estimado=ruido,
         hist_entropia=_entropia(hist),
-        hist_uniformidad=float((p ** 2).sum()),
-        hist_sesgo=sesgo_h, hist_curtosis=curtosis_h,
-        densidad_bordes=densidad_bordes, gradiente_medio=grad_medio,
-        wb_ratio_rg=wb_rg, wb_ratio_bg=wb_bg,
+        hist_uniformidad=float((p**2).sum()),
+        hist_sesgo=sesgo_h,
+        hist_curtosis=curtosis_h,
+        densidad_bordes=densidad_bordes,
+        gradiente_medio=grad_medio,
+        wb_ratio_rg=wb_rg,
+        wb_ratio_bg=wb_bg,
         colorido=_colorido(img),
         color_dominante_hex=dom_hex,
         saturacion_media=float(s.mean()),
@@ -2686,6 +3332,949 @@ def split_por_grupo(registros: list[dict], campo_grupo: str = "sesion",
             test.extend(grupos[g])
 
     return {"train": train, "val": val, "test": test}
+=== FILE: D:\Proyectos ML\Recolector de datos\src\entrenador.py ===
+import argparse
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from entrenamiento.servicio_entrenamiento import crear_servicio
+from entrenamiento.tipos import (
+    ConfigEntrenamiento, ErrorEntrenamiento, Reporte,
+)
+
+
+def parsear(servicio, d: ConfigEntrenamiento) -> argparse.Namespace:
+    p = argparse.ArgumentParser(
+        description="Entrena el clasificador de residuos")
+    p.add_argument("--fuentes", nargs="+", default=list(d.fuentes),
+                   choices=sorted(servicio.fuentes))
+    p.add_argument("--modelo", default=d.modelo,
+                   choices=sorted(servicio.entrenadores))
+    p.add_argument("--base", dest="base_yolo", default=d.base_yolo,
+                   help="Pesos base de YOLO (se descargan la primera vez)")
+    p.add_argument("--epochs", type=int, default=d.epochs)
+    p.add_argument("--batch", type=int, default=d.batch)
+    p.add_argument("--lr", type=float, default=d.lr, help="solo mobilenet")
+    p.add_argument("--workers", type=int, default=d.workers)
+    p.add_argument("--device", default=d.device, help="auto | cpu | 0")
+    p.add_argument("--semilla", type=int, default=d.semilla)
+    p.add_argument("--sin-limpieza", action="store_true",
+                   help="No aplicar la limpieza de ruido")
+    p.add_argument("--calidad", action="store_true",
+                   help="Aplicar ademÃ¡s el filtro de calidad de imagen")
+    p.add_argument("--solo-dataset", action="store_true")
+    return p.parse_args()
+
+
+def main() -> None:
+    servicio = crear_servicio()
+    args = parsear(servicio, ConfigEntrenamiento())
+    try:
+        cfg = ConfigEntrenamiento(
+            fuentes=tuple(args.fuentes), modelo=args.modelo,
+            base_yolo=args.base_yolo, epochs=args.epochs, batch=args.batch,
+            lr=args.lr, workers=args.workers, device=args.device,
+            semilla=args.semilla, limpieza=not args.sin_limpieza,
+            calidad=args.calidad, solo_dataset=args.solo_dataset,
+        )
+        reporte = Reporte(log=lambda mensaje, nivel="": print(mensaje, flush=True))
+        resultado = servicio.ejecutar(cfg, reporte)
+    except (ValueError, ErrorEntrenamiento) as e:
+        raise SystemExit(f"[ERROR] {e}")
+
+    if resultado.instalado:
+        print(f"\nModelo instalado en {resultado.ruta_modelo}")
+
+
+if __name__ == "__main__":
+    main()
+=== FILE: D:\Proyectos ML\Recolector de datos\src\entrenamiento\dataset.py ===
+from __future__ import annotations
+
+import os
+import random
+import shutil
+from abc import ABC, abstractmethod
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable, Sequence
+
+import pandas as pd
+
+from analisis.estandar import EstandarDataset, ReglaNoNulo, ReglaRango
+from core.hashing import sha256_archivo
+from core.presets import preset_capturas, preset_publico
+from core.rutas import CLASES_VALIDAS
+from entrenamiento.tipos import (
+    DATASET_DIR, INDICE_DATASET_CSV, SPLITS, ConfigEntrenamiento,
+    DatasetInvalido, Reporte,
+)
+from limpieza.etapas.limpieza_datos import EtapaLimpieza
+from metadata.repositorio import RepositorioMetadata, nuevo_repositorio
+from servicios.extraccion_caracteristicas import ServicioExtraccionCaracteristicas
+
+
+@dataclass(frozen=True)
+class FuenteDataset:
+    clave: str
+    etiqueta: str
+    raiz: Path
+    metadata: Path
+
+
+def fuentes_disponibles() -> dict[str, FuenteDataset]:
+    publico, capturas = preset_publico(), preset_capturas()
+    return {
+        "publico": FuenteDataset(
+            "publico", publico.etiqueta, publico.directorio, publico.metadata),
+        "capturas": FuenteDataset(
+            "capturas", capturas.etiqueta, capturas.directorio, capturas.metadata),
+    }
+
+
+class CargadorFuente:
+
+    def __init__(
+        self,
+        extractor: ServicioExtraccionCaracteristicas | None = None,
+        repo: RepositorioMetadata | None = None,
+    ):
+        self._extractor = extractor or ServicioExtraccionCaracteristicas()
+        self._repo = repo or nuevo_repositorio()
+
+    def cargar(self, fuente: FuenteDataset, reporte: Reporte) -> pd.DataFrame:
+        reporte.log(f"[{fuente.etiqueta}] {fuente.raiz}")
+        if not fuente.raiz.exists():
+            reporte.log("  la carpeta no existe, se omite", "warn")
+            return pd.DataFrame()
+
+        reporte.log("  leyendo imÃ¡genes y extrayendo caracterÃ­sticas "
+                    "(puede tardar)â€¦")
+        df = self._extractor.extraer_con_metadata(fuente.raiz)
+        if df.empty:
+            reporte.log("  sin imÃ¡genes, se omite", "warn")
+            return df
+
+        leidas = len(df)
+        df = self._descartar_invalidas(df, fuente)
+        df = df[df["clase"].isin(CLASES_VALIDAS)].copy()
+        reporte.log(f"  {leidas} leÃ­das â†’ {len(df)} vÃ¡lidas "
+                    f"en las clases {CLASES_VALIDAS}")
+
+        df["ruta_abs"] = [str((fuente.raiz / r).resolve()) for r in df["ruta"]]
+        df["fuente_entrenamiento"] = fuente.clave
+        return df.reset_index(drop=True)
+
+    def _descartar_invalidas(
+        self, df: pd.DataFrame, fuente: FuenteDataset
+    ) -> pd.DataFrame:
+        if not fuente.metadata.exists():
+            return df
+        invalidas = {
+            r.archivo for r in self._repo.leer(fuente.metadata)
+            if not r.es_valido()
+        }
+        return df[~df["archivo"].isin(invalidas)]
+
+
+class FiltroDataset(ABC):
+    nombre: str = "filtro"
+
+    @abstractmethod
+    def aplicar(
+        self, df: pd.DataFrame, fuente: FuenteDataset, reporte: Reporte
+    ) -> pd.DataFrame: ...
+
+
+def estandar_calidad_entrenamiento() -> EstandarDataset:
+    return EstandarDataset("Calidad para entrenamiento", [
+        ReglaNoNulo("ancho"),
+        ReglaNoNulo("alto"),
+        ReglaRango("ancho", 224, 4096),
+        ReglaRango("alto", 224, 4096),
+        ReglaRango("brillo_medio", 20, 235),
+        ReglaRango("varianza_laplaciano", 50, 5000),
+        ReglaRango("ruido_estimado", 0, 25),
+    ])
+
+
+class FiltroCalidad(FiltroDataset):
+    nombre = "calidad de imagen"
+
+    def __init__(self, estandar: EstandarDataset | None = None):
+        self._estandar = estandar or estandar_calidad_entrenamiento()
+
+    def aplicar(self, df, fuente, reporte):
+        resultado = self._estandar.evaluar(df)
+        return resultado.aprobadas.reset_index(drop=True)
+
+
+class FiltroRuido(FiltroDataset):
+    nombre = "limpieza de ruido"
+
+    def __init__(self, fabrica_etapa: Callable[[], EtapaLimpieza] = EtapaLimpieza):
+        self._fabrica_etapa = fabrica_etapa
+
+    def aplicar(self, df, fuente, reporte):
+        partes = []
+        for clase, sub in df.groupby("clase"):
+            try:
+                partes.append(self._fabrica_etapa().aplicar(sub.copy()).df)
+            except Exception as e:
+                reporte.log(f"  limpieza fallÃ³ en '{clase}': {e}; "
+                            "se conserva sin limpiar", "warn")
+                partes.append(sub)
+        return pd.concat(partes, ignore_index=True) if partes else df
+
+
+def filtros_desde_config(cfg: ConfigEntrenamiento) -> list[FiltroDataset]:
+    filtros: list[FiltroDataset] = []
+    if cfg.calidad:
+        filtros.append(FiltroCalidad())
+    if cfg.limpieza:
+        filtros.append(FiltroRuido())
+    return filtros
+
+
+# Deduplicado y construcciÃ³n
+class Deduplicador:
+    def __init__(self, funcion_hash: Callable[[Path], str] = sha256_archivo):
+        self._hash = funcion_hash
+
+    def aplicar(self, df: pd.DataFrame, reporte: Reporte) -> pd.DataFrame:
+        reporte.log("Calculando SHA-256 para eliminar duplicados exactosâ€¦")
+        df = df.copy()
+        df["sha"] = [self._hash(Path(r)) for r in df["ruta_abs"]]
+
+        # Misma imagen con dos clases distintas: ambigua, se descarta entera.
+        ambiguas = df.groupby("sha")["clase"].transform("nunique") > 1
+        if ambiguas.any():
+            reporte.log(f"  {int(ambiguas.sum())} imÃ¡genes con la misma huella "
+                        "pero distinta clase: descartadas", "warn")
+            df = df[~ambiguas]
+
+        antes = len(df)
+        df = df.drop_duplicates("sha").reset_index(drop=True)
+        reporte.log(f"  duplicados eliminados: {antes - len(df)}")
+        return df
+
+
+class ConstructorDataset:
+    def __init__(self, cargador: CargadorFuente, deduplicador: Deduplicador):
+        self._cargador = cargador
+        self._deduplicador = deduplicador
+
+    def construir(
+        self,
+        fuentes: Sequence[FuenteDataset],
+        filtros: Sequence[FiltroDataset],
+        reporte: Reporte,
+    ) -> pd.DataFrame:
+        partes: list[pd.DataFrame] = []
+        for fuente in fuentes:
+            reporte.comprobar_cancelacion()
+            df = self._cargador.cargar(fuente, reporte)
+            if df.empty:
+                continue
+            for filtro in filtros:
+                antes = len(df)
+                df = filtro.aplicar(df, fuente, reporte)
+                reporte.log(f"  {filtro.nombre}: {antes} â†’ {len(df)}")
+            if not df.empty:
+                partes.append(df)
+
+        if not partes:
+            raise DatasetInvalido(
+                "No se encontraron imÃ¡genes vÃ¡lidas en las fuentes elegidas.")
+        df = pd.concat(partes, ignore_index=True)
+        return self._deduplicador.aplicar(df, reporte)
+
+
+# DivisiÃ³n
+class DivisorEstratificado:
+    def __init__(
+        self,
+        ratios: tuple[float, float, float] = (0.7, 0.15, 0.15),
+        semilla: int = 42,
+        min_sesiones: int = 6,
+    ):
+        self._ratios = ratios
+        self._semilla = semilla
+        self._min_sesiones = min_sesiones
+
+    @classmethod
+    def desde_config(cls, cfg: ConfigEntrenamiento) -> "DivisorEstratificado":
+        return cls(cfg.ratios, cfg.semilla)
+
+    def dividir(self, df: pd.DataFrame) -> pd.DataFrame:
+        rng = random.Random(self._semilla)
+        salida = df.copy()
+        salida["split"] = ""
+
+        for _, sub in df.groupby("clase"):
+            grupos = self._grupos(sub)
+            claves = sorted(grupos)
+            rng.shuffle(claves)
+
+            objetivo = [r * len(sub) for r in self._ratios]
+            actual = [0, 0, 0]
+            for clave in claves:
+                indices = grupos[clave]
+                destino = max(range(3), key=lambda i: objetivo[i] - actual[i])
+                salida.loc[indices, "split"] = SPLITS[destino]
+                actual[destino] += len(indices)
+        return salida
+
+    def _grupos(self, sub: pd.DataFrame) -> dict[str, list]:
+        if "sesion" in sub.columns:
+            sesiones = sub["sesion"].fillna("").astype(str).str.strip()
+        else:
+            sesiones = pd.Series("", index=sub.index)
+        usar_sesion = sesiones[sesiones != ""].nunique() >= self._min_sesiones
+
+        grupos: dict[str, list] = {}
+        for pos, (indice, sesion) in enumerate(sesiones.items()):
+            if usar_sesion and sesion:
+                clave = sesion
+            else:
+                clave = f"blk::{pos // 30}"   
+            grupos.setdefault(clave, []).append(indice)
+        return grupos
+
+
+class VerificadorDivision:
+    def __init__(self, minimo_por_celda: int = 20, desbalance_max: float = 2.0):
+        self._minimo = minimo_por_celda
+        self._desbalance = desbalance_max
+
+    def verificar(self, df: pd.DataFrame, reporte: Reporte) -> pd.DataFrame:
+        tabla = pd.crosstab(df["clase"], df["split"]).reindex(
+            index=list(CLASES_VALIDAS), columns=list(SPLITS), fill_value=0
+        )
+        reporte.log("ImÃ¡genes por clase y split:\n" + tabla.to_string())
+
+        vacias = [(c, s) for c in tabla.index for s in tabla.columns
+                  if tabla.loc[c, s] == 0]
+        if vacias:
+            detalle = ", ".join(f"{c}/{s}" for c, s in vacias)
+            raise DatasetInvalido(
+                f"Hay clases sin imÃ¡genes en algÃºn split ({detalle}). "
+                "Faltan datos o la divisiÃ³n no alcanza."
+            )
+        if (tabla < self._minimo).any().any():
+            reporte.log(f"AlgÃºn split tiene menos de {self._minimo} imÃ¡genes "
+                        "por clase: las mÃ©tricas serÃ¡n poco fiables.", "warn")
+        razon = tabla["train"].max() / max(tabla["train"].min(), 1)
+        if razon > self._desbalance:
+            reporte.log(f"Desbalance en train ({razon:.1f}x entre clases).",
+                        "warn")
+        return tabla
+
+
+class MaterializadorDataset:
+
+    def __init__(
+        self,
+        destino: Path = DATASET_DIR,
+        indice_csv: Path = INDICE_DATASET_CSV,
+    ):
+        self._destino = Path(destino)
+        self._indice = Path(indice_csv)
+
+    @property
+    def destino(self) -> Path:
+        return self._destino
+
+    def materializar(self, df: pd.DataFrame, reporte: Reporte) -> Path:
+        if self._destino.exists():
+            shutil.rmtree(self._destino)
+        for fila in df.itertuples():
+            origen = Path(fila.ruta_abs)
+            nombre = f"{fila.fuente_entrenamiento}_{origen.name}"
+            self._enlazar(origen, self._destino / fila.split / fila.clase / nombre)
+
+        columnas = [c for c in ("split", "clase", "fuente_entrenamiento",
+                                "archivo", "ruta_abs", "sha") if c in df.columns]
+        self._indice.parent.mkdir(parents=True, exist_ok=True)
+        df[columnas].to_csv(self._indice, index=False)
+        reporte.log(f"Dataset escrito en {self._destino}", "ok")
+        return self._destino
+
+    @staticmethod
+    def _enlazar(origen: Path, destino: Path) -> None:
+        destino.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.link(origen, destino)
+        except OSError:
+            shutil.copy2(origen, destino)
+=== FILE: D:\Proyectos ML\Recolector de datos\src\entrenamiento\entrenadores.py ===
+from __future__ import annotations
+
+import shutil
+from abc import ABC, abstractmethod
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Mapping
+
+from entrenamiento.tipos import (
+    RUNS_DIR, SPLITS, ConfigEntrenamiento, ErrorEntrenamiento, Reporte,
+)
+from servicios.clasificacion.factory import (
+    ETIQUETAS, RUTAS_MODELO, TAMANO_ENTRADA,
+)
+
+
+@dataclass
+class ResultadoModelo:
+    pesos: Path
+    metricas: dict[str, Any] = field(default_factory=dict)
+
+
+class EntrenadorModelo(ABC):
+    clave: str = ""
+    etiqueta: str = ""
+    parametros: frozenset[str] = frozenset()
+
+    @abstractmethod
+    def entrenar(
+        self, dataset_dir: Path, cfg: ConfigEntrenamiento, reporte: Reporte
+    ) -> ResultadoModelo: ...
+
+
+_REGISTRO: dict[str, type[EntrenadorModelo]] = {}
+
+
+def registrar(cls: type[EntrenadorModelo]) -> type[EntrenadorModelo]:
+    _REGISTRO[cls.clave] = cls
+    return cls
+
+
+def entrenadores_disponibles() -> dict[str, type[EntrenadorModelo]]:
+    return dict(_REGISTRO)
+
+
+def resolver_dispositivo(preferido: str) -> str:
+    if preferido != "auto":
+        return preferido
+    try:
+        import torch
+        return "0" if torch.cuda.is_available() else "cpu"
+    except ImportError:
+        return "cpu"
+
+
+@registrar
+class EntrenadorYOLO(EntrenadorModelo):
+    clave = "yolo"
+    etiqueta = "YOLOv8-cls"
+    parametros = frozenset({"base_yolo"})
+
+    def entrenar(self, dataset_dir, cfg, reporte):
+        from ultralytics import YOLO
+
+        dispositivo = resolver_dispositivo(cfg.device)
+        modelo = YOLO(cfg.base_yolo)
+
+        def al_terminar_epoca(trainer) -> None:
+            metricas = getattr(trainer, "metrics", None) or {}
+            acc = next((v for k, v in metricas.items()
+                        if "accuracy_top1" in k), None)
+            texto = f"Ã‰poca {trainer.epoch + 1}/{cfg.epochs}"
+            if acc is not None:
+                texto += f" Â· val top1 {float(acc):.3f}"
+            reporte.log(texto)
+            reporte.progreso((trainer.epoch + 1) / cfg.epochs, texto)
+            if reporte.cancelado():
+                trainer.stop = True
+
+        modelo.add_callback("on_fit_epoch_end", al_terminar_epoca)
+        modelo.train(
+            data=str(dataset_dir), epochs=cfg.epochs, imgsz=TAMANO_ENTRADA,
+            batch=cfg.batch, device=dispositivo, workers=cfg.workers,
+            seed=cfg.semilla, plots=False, verbose=False,
+            project=str(RUNS_DIR), name="clasificador", exist_ok=True,
+            patience=15, auto_augment="randaugment", erasing=0.4,
+            hsv_h=0.02, hsv_s=0.6, hsv_v=0.4, scale=0.5,
+            fliplr=0.5, flipud=0.5,
+        )
+        reporte.comprobar_cancelacion()
+
+        mejor = Path(modelo.trainer.save_dir) / "weights" / "best.pt"
+        final = YOLO(str(mejor))
+        self._verificar_clases(final)
+
+        metricas: dict[str, Any] = {}
+        try:
+            m = final.val(
+                data=str(dataset_dir), split="test", imgsz=TAMANO_ENTRADA,
+                device=dispositivo, verbose=False, plots=False,
+            )
+            metricas["exactitud_test"] = float(m.top1)
+            reporte.log(f"Exactitud en TEST (top1): {m.top1:.4f}", "ok")
+        except Exception as e:
+            reporte.log(f"No se pudo evaluar en test: {e}", "warn")
+        return ResultadoModelo(pesos=mejor, metricas=metricas)
+
+    @staticmethod
+    def _verificar_clases(modelo) -> None:
+        nombres = [modelo.names[i] for i in sorted(modelo.names)]
+        if nombres != list(ETIQUETAS):
+            raise ErrorEntrenamiento(
+                f"El modelo aprendiÃ³ las clases {nombres} pero la app espera "
+                f"{list(ETIQUETAS)}."
+            )
+
+
+class _PreparadorDatosMobileNet:
+    @staticmethod
+    def cargadores(dataset_dir: Path, cfg: ConfigEntrenamiento):
+        from torch.utils.data import DataLoader
+        from torchvision import datasets, transforms
+
+        norm = transforms.Normalize([0.485, 0.456, 0.406],
+                                    [0.229, 0.224, 0.225])
+        tf_train = transforms.Compose([
+            transforms.RandomResizedCrop(TAMANO_ENTRADA, scale=(0.6, 1.0)),
+            transforms.RandomHorizontalFlip(),
+            transforms.RandomVerticalFlip(),
+            transforms.RandomRotation(20),
+            transforms.ColorJitter(0.3, 0.3, 0.3, 0.05),
+            transforms.ToTensor(), norm,
+        ])
+        tf_eval = transforms.Compose([
+            transforms.Resize((TAMANO_ENTRADA, TAMANO_ENTRADA)),
+            transforms.ToTensor(), norm,
+        ])
+        conjuntos = {
+            s: datasets.ImageFolder(
+                str(dataset_dir / s), tf_train if s == "train" else tf_eval)
+            for s in SPLITS
+        }
+        if conjuntos["train"].classes != list(ETIQUETAS):
+            raise ErrorEntrenamiento(
+                f"Clases {conjuntos['train'].classes} != {list(ETIQUETAS)}")
+
+        quitar_ultimo = len(conjuntos["train"]) > cfg.batch
+        return {
+            s: DataLoader(
+                conjuntos[s], batch_size=cfg.batch, shuffle=(s == "train"),
+                num_workers=cfg.workers,
+                drop_last=(s == "train" and quitar_ultimo),
+            )
+            for s in SPLITS
+        }
+
+    @staticmethod
+    def crear_modelo(dev):
+        import torch.nn as nn
+        from torchvision import models
+
+        modelo = models.mobilenet_v3_small(
+            weights=models.MobileNet_V3_Small_Weights.DEFAULT)
+        modelo.classifier[-1] = nn.Linear(
+            modelo.classifier[-1].in_features, len(ETIQUETAS))
+        return modelo.to(dev)
+
+    @staticmethod
+    def criterio(targets, dev):
+        import numpy as np
+        import torch
+        import torch.nn as nn
+
+        cuentas = np.bincount(targets, minlength=len(ETIQUETAS))
+        pesos = torch.tensor(cuentas.sum() / (len(cuentas) * cuentas),
+                             dtype=torch.float32).to(dev)
+        return nn.CrossEntropyLoss(weight=pesos, label_smoothing=0.05)
+
+
+class _EvaluadorMobileNet:
+    @staticmethod
+    def evaluar(modelo, cargador, dev, reporte):
+        import numpy as np
+        import torch
+
+        modelo.eval()
+        aciertos, n = 0, 0
+        confusion = np.zeros((len(ETIQUETAS), len(ETIQUETAS)), dtype=int)
+        with torch.no_grad():
+            for x, y in cargador:
+                reporte.comprobar_cancelacion()
+                pred = modelo(x.to(dev)).argmax(1).cpu()
+                aciertos += int((pred == y).sum())
+                n += len(y)
+                for real, p in zip(y.tolist(), pred.tolist()):
+                    confusion[real, p] += 1
+        return aciertos / max(n, 1), confusion
+
+    @staticmethod
+    def formatear_confusion(confusion) -> str:
+        ancho = max(len(e) for e in ETIQUETAS)
+        cabecera = " " * (ancho + 2) + " ".join(
+            f"{e:>{ancho}}" for e in ETIQUETAS)
+        filas = [
+            f"{e:>{ancho}}  " + " ".join(f"{v:>{ancho}}" for v in fila)
+            for e, fila in zip(ETIQUETAS, confusion)
+        ]
+        return "\n".join(
+            ["Matriz de confusiÃ³n (filas=real, columnas=predicho):",
+             cabecera, *filas])
+
+
+@registrar
+class EntrenadorMobileNet(EntrenadorModelo):
+    clave = "mobilenet"
+    etiqueta = "MobileNetV3-small"
+    parametros = frozenset({"lr"})
+    PACIENCIA = 10
+
+    def entrenar(self, dataset_dir, cfg, reporte):
+        import torch
+
+        torch.manual_seed(cfg.semilla)
+        dev = self._dispositivo(cfg.device)
+        cargadores = _PreparadorDatosMobileNet.cargadores(dataset_dir, cfg)
+        modelo = _PreparadorDatosMobileNet.crear_modelo(dev)
+        criterio = _PreparadorDatosMobileNet.criterio(
+            cargadores["train"].dataset.targets, dev)
+        optimizador = torch.optim.AdamW(
+            modelo.parameters(), lr=cfg.lr, weight_decay=1e-4)
+        planificador = torch.optim.lr_scheduler.CosineAnnealingLR(
+            optimizador, T_max=cfg.epochs)
+
+        mejor_acc, mejor_estado, sin_mejora = -1.0, None, 0
+        for epoca in range(1, cfg.epochs + 1):
+            perdida = self._epoca(
+                modelo, cargadores["train"], criterio, optimizador, dev, reporte)
+            planificador.step()
+            acc, _ = _EvaluadorMobileNet.evaluar(
+                modelo, cargadores["val"], dev, reporte)
+
+            texto = (f"Ã‰poca {epoca}/{cfg.epochs} Â· loss {perdida:.4f} "
+                     f"Â· val acc {acc:.4f}")
+            reporte.log(texto)
+            reporte.progreso(epoca / cfg.epochs, texto)
+
+            if acc > mejor_acc:
+                mejor_acc, sin_mejora = acc, 0
+                mejor_estado = {k: v.detach().cpu().clone()
+                                for k, v in modelo.state_dict().items()}
+            else:
+                sin_mejora += 1
+                if sin_mejora >= self.PACIENCIA:
+                    reporte.log("Early stopping: la validaciÃ³n ya no mejora.")
+                    break
+
+        modelo.load_state_dict(mejor_estado)
+        acc_test, confusion = _EvaluadorMobileNet.evaluar(
+            modelo, cargadores["test"], dev, reporte)
+        reporte.log(f"Exactitud en TEST: {acc_test:.4f}", "ok")
+        reporte.log(_EvaluadorMobileNet.formatear_confusion(confusion))
+
+        RUNS_DIR.mkdir(parents=True, exist_ok=True)
+        pesos = RUNS_DIR / "mobilenet_best.pth"
+        torch.save(mejor_estado, pesos)
+        return ResultadoModelo(pesos=pesos, metricas={
+            "exactitud_val": mejor_acc,
+            "exactitud_test": acc_test,
+            "confusion": confusion.tolist(),
+            "etiquetas": list(ETIQUETAS),
+        })
+
+    @staticmethod
+    def _dispositivo(preferido: str):
+        import torch
+        d = resolver_dispositivo(preferido)
+        return torch.device("cpu" if d == "cpu" else f"cuda:{d}")
+
+    @staticmethod
+    def _epoca(modelo, cargador, criterio, optimizador, dev, reporte) -> float:
+        modelo.train()
+        total, n = 0.0, 0
+        for x, y in cargador:
+            reporte.comprobar_cancelacion()
+            x, y = x.to(dev), y.to(dev)
+            optimizador.zero_grad()
+            perdida = criterio(modelo(x), y)
+            perdida.backward()
+            optimizador.step()
+            total += perdida.item() * len(y)
+            n += len(y)
+        return total / max(n, 1)
+
+
+class InstaladorModelo:
+    def __init__(self, destinos: Mapping[str, Path] | None = None):
+        self._destinos = dict(destinos if destinos is not None else RUTAS_MODELO)
+
+    def instalar(self, clave: str, pesos: Path) -> Path:
+        destino = self._destinos[clave]
+        destino.parent.mkdir(parents=True, exist_ok=True)
+        if destino.exists():
+            marca = datetime.now().strftime("%Y%m%d_%H%M%S")
+            respaldo = destino.with_name(
+                f"{destino.stem}_{marca}{destino.suffix}")
+            shutil.copy2(destino, respaldo)
+        shutil.copy2(pesos, destino)
+        return destino
+=== FILE: D:\Proyectos ML\Recolector de datos\src\entrenamiento\servicio_entrenamiento.py ===
+from __future__ import annotations
+
+import json
+from datetime import datetime
+from pathlib import Path
+from typing import Callable, Mapping
+
+from entrenamiento.dataset import (
+    CargadorFuente, ConstructorDataset, Deduplicador, DivisorEstratificado,
+    FiltroDataset, FuenteDataset, MaterializadorDataset, VerificadorDivision,
+    filtros_desde_config, fuentes_disponibles,
+)
+from entrenamiento.entrenadores import (
+    EntrenadorModelo, InstaladorModelo, entrenadores_disponibles,
+)
+from entrenamiento.tipos import (
+    REPORTE_JSON, ConfigEntrenamiento, ErrorEntrenamiento, Reporte,
+    ResultadoEntrenamiento,
+)
+
+FRACCION_DATASET = 0.15   
+FRACCION_ENTRENO = 0.97   
+
+
+class EscritorReporte:
+    def __init__(self, destino: Path = REPORTE_JSON):
+        self._destino = Path(destino)
+
+    def escribir(
+        self, cfg: ConfigEntrenamiento, resultado: ResultadoEntrenamiento
+    ) -> Path:
+        payload = {
+            "fecha": datetime.now().isoformat(timespec="seconds"),
+            "config": cfg.a_dict(),
+            "conteo": resultado.conteo.to_dict(),
+            "metricas": resultado.metricas,
+            "modelo_instalado": (
+                str(resultado.ruta_modelo) if resultado.ruta_modelo else None),
+        }
+        self._destino.parent.mkdir(parents=True, exist_ok=True)
+        with open(self._destino, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2, ensure_ascii=False,
+                      default=lambda o: o.item() if hasattr(o, "item") else str(o))
+        return self._destino
+
+
+class ServicioEntrenamiento:
+    def __init__(
+        self,
+        constructor: ConstructorDataset,
+        verificador: VerificadorDivision,
+        materializador: MaterializadorDataset,
+        instalador: InstaladorModelo,
+        escritor: EscritorReporte,
+        fuentes: Mapping[str, FuenteDataset] | None = None,
+        entrenadores: Mapping[str, type[EntrenadorModelo]] | None = None,
+        fabrica_filtros: Callable[
+            [ConfigEntrenamiento], list[FiltroDataset]] = filtros_desde_config,
+        fabrica_divisor: Callable[
+            [ConfigEntrenamiento], DivisorEstratificado
+        ] = DivisorEstratificado.desde_config,
+    ):
+        self._constructor = constructor
+        self._verificador = verificador
+        self._materializador = materializador
+        self._instalador = instalador
+        self._escritor = escritor
+        self._fuentes = dict(fuentes or fuentes_disponibles())
+        self._entrenadores = dict(entrenadores or entrenadores_disponibles())
+        self._fabrica_filtros = fabrica_filtros
+        self._fabrica_divisor = fabrica_divisor
+
+    @property
+    def fuentes(self) -> dict[str, FuenteDataset]:
+        return dict(self._fuentes)
+
+    @property
+    def entrenadores(self) -> dict[str, type[EntrenadorModelo]]:
+        return dict(self._entrenadores)
+
+    def ejecutar(
+        self, cfg: ConfigEntrenamiento, reporte: Reporte | None = None
+    ) -> ResultadoEntrenamiento:
+        reporte = reporte or Reporte()
+        self._validar(cfg)
+
+        resultado = self._preparar_dataset(cfg, reporte)
+        if cfg.solo_dataset:
+            reporte.log("Dataset preparado; entrenamiento omitido "
+                        "(solo dataset).", "ok")
+            reporte.progreso(1.0, "Dataset listo")
+            self._escritor.escribir(cfg, resultado)
+            return resultado
+
+        self._entrenar(cfg, resultado, reporte)
+        self._escritor.escribir(cfg, resultado)
+        reporte.progreso(1.0, "Listo")
+        return resultado
+
+    def _validar(self, cfg: ConfigEntrenamiento) -> None:
+        desconocidas = [f for f in cfg.fuentes if f not in self._fuentes]
+        if desconocidas:
+            raise ErrorEntrenamiento(f"Fuente(s) desconocida(s): {desconocidas}")
+        if cfg.modelo not in self._entrenadores:
+            raise ErrorEntrenamiento(
+                f"Modelo desconocido: {cfg.modelo}. "
+                f"Disponibles: {sorted(self._entrenadores)}")
+
+    def _preparar_dataset(
+        self, cfg: ConfigEntrenamiento, reporte: Reporte
+    ) -> ResultadoEntrenamiento:
+        fase = reporte.subrango(0.0, FRACCION_DATASET)
+
+        fase.progreso(0.0, "Leyendo y filtrando imÃ¡genes")
+        df = self._constructor.construir(
+            [self._fuentes[f] for f in cfg.fuentes],
+            self._fabrica_filtros(cfg), reporte)
+
+        reporte.comprobar_cancelacion()
+        fase.progreso(0.7, "Dividiendo en train/val/test")
+        df = self._fabrica_divisor(cfg).dividir(df)
+        conteo = self._verificador.verificar(df, reporte)
+
+        fase.progreso(0.85, "Escribiendo dataset")
+        self._materializador.materializar(df, reporte)
+        fase.progreso(1.0, "Dataset listo")
+        return ResultadoEntrenamiento(
+            modelo=cfg.modelo, dataset=df, conteo=conteo)
+
+    def _entrenar(
+        self,
+        cfg: ConfigEntrenamiento,
+        resultado: ResultadoEntrenamiento,
+        reporte: Reporte,
+    ) -> None:
+        reporte.comprobar_cancelacion()
+        entrenador = self._entrenadores[cfg.modelo]()
+        reporte.log(f"Entrenando {entrenador.etiqueta}â€¦")
+
+        salida = entrenador.entrenar(
+            self._materializador.destino, cfg,
+            reporte.subrango(FRACCION_DATASET, FRACCION_ENTRENO))
+        resultado.metricas = salida.metricas
+
+        reporte.comprobar_cancelacion()
+        reporte.progreso(FRACCION_ENTRENO, "Instalando modelo")
+        resultado.ruta_modelo = self._instalador.instalar(
+            cfg.modelo, salida.pesos)
+
+
+def crear_servicio() -> ServicioEntrenamiento:
+    return ServicioEntrenamiento(
+        constructor=ConstructorDataset(CargadorFuente(), Deduplicador()),
+        verificador=VerificadorDivision(),
+        materializador=MaterializadorDataset(),
+        instalador=InstaladorModelo(),
+        escritor=EscritorReporte(),
+    )
+=== FILE: D:\Proyectos ML\Recolector de datos\src\entrenamiento\tipos.py ===
+from __future__ import annotations
+
+import os
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any, Callable
+
+import pandas as pd
+
+from core.rutas import DATA_DIR
+
+ENTRENAMIENTO_DIR = DATA_DIR / "entrenamiento"
+DATASET_DIR = ENTRENAMIENTO_DIR / "dataset_cls"
+RUNS_DIR = ENTRENAMIENTO_DIR / "runs"
+INDICE_DATASET_CSV = ENTRENAMIENTO_DIR / "dataset_final.csv"
+REPORTE_JSON = ENTRENAMIENTO_DIR / "reporte_entrenamiento.json"
+
+SPLITS = ("train", "val", "test")
+
+
+class ErrorEntrenamiento(Exception):
+    pass
+
+
+class DatasetInvalido(ErrorEntrenamiento):
+    pass
+
+
+class EntrenamientoCancelado(ErrorEntrenamiento):
+    pass
+
+
+@dataclass(frozen=True)
+class ConfigEntrenamiento:
+    fuentes: tuple[str, ...] = ("publico", "capturas")
+    modelo: str = "yolo"
+    base_yolo: str = "yolov8s-cls.pt"
+    epochs: int = 50
+    batch: int = 32
+    lr: float = 3e-4
+    workers: int = 0 if os.name == "nt" else 2
+    device: str = "auto"
+    semilla: int = 42
+    ratios: tuple[float, float, float] = (0.7, 0.15, 0.15)
+    limpieza: bool = False
+    calidad: bool = False
+    solo_dataset: bool = False
+
+    def __post_init__(self) -> None:
+        if not self.fuentes:
+            raise ValueError("Elige al menos una fuente de datos.")
+        if self.epochs < 1:
+            raise ValueError("Las Ã©pocas deben ser >= 1.")
+        if self.batch < 1:
+            raise ValueError("El batch debe ser >= 1.")
+        if self.lr <= 0:
+            raise ValueError("El learning rate debe ser > 0.")
+        if self.workers < 0:
+            raise ValueError("Los workers deben ser >= 0.")
+        if len(self.ratios) != 3 or min(self.ratios) <= 0 \
+                or abs(sum(self.ratios) - 1.0) > 1e-6:
+            raise ValueError("Los ratios train/val/test deben ser > 0 y sumar 1.")
+
+    def a_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class ResultadoEntrenamiento:
+    modelo: str
+    dataset: pd.DataFrame
+    conteo: pd.DataFrame
+    metricas: dict[str, Any] = field(default_factory=dict)
+    ruta_modelo: Path | None = None
+
+    @property
+    def instalado(self) -> bool:
+        return self.ruta_modelo is not None
+
+
+@dataclass
+class Reporte:
+    log: Callable[..., None] = lambda mensaje, nivel="": None
+    progreso: Callable[[float, str], None] = lambda fraccion, texto: None
+    cancelado: Callable[[], bool] = lambda: False
+
+    def comprobar_cancelacion(self) -> None:
+        if self.cancelado():
+            raise EntrenamientoCancelado("Entrenamiento cancelado por el usuario.")
+
+    def subrango(self, inicio: float, fin: float) -> "Reporte":
+        def progreso(fraccion: float, texto: str) -> None:
+            f = max(0.0, min(1.0, fraccion))
+            self.progreso(inicio + (fin - inicio) * f, texto)
+
+        return Reporte(self.log, progreso, self.cancelado)
 === FILE: D:\Proyectos ML\Recolector de datos\src\limpieza\cumplimiento.py ===
 from __future__ import annotations
 
@@ -3025,6 +4614,7 @@ class EtapaMejora(EtapaImagen):
     @staticmethod
     def _ruido(gris) -> float:
         import cv2
+
         suave = cv2.GaussianBlur(gris, (5, 5), 0)
         return float(np.std(gris.astype(np.float32) - suave.astype(np.float32)))
 
@@ -3035,8 +4625,12 @@ class EtapaMejora(EtapaImagen):
         df = df.copy()
         if "ruta" not in df.columns:
             return ResultadoEtapa(
-                nombre=self.nombre, tema=self.tema, df=df, df_antes=df_antes,
-                metricas={"filas_afectadas": 0}, mensaje="Sin columna 'ruta'",
+                nombre=self.nombre,
+                tema=self.tema,
+                df=df,
+                df_antes=df_antes,
+                metricas={"filas_afectadas": 0},
+                mensaje="Sin columna 'ruta'",
             )
 
         if "ruta_original" not in df.columns:
@@ -3076,18 +4670,38 @@ class EtapaMejora(EtapaImagen):
             nueva = self._destino(df, idx, "mejoradas", p.suffix)
             cv2.imwrite(str(nueva), suave)
             df.at[idx, "ruta"] = str(nueva)
-            despues.append(self._ruido(cv2.cvtColor(suave, cv2.COLOR_BGR2GRAY)))
+            ruido_final = self._ruido(cv2.cvtColor(suave, cv2.COLOR_BGR2GRAY))
+            despues.append(ruido_final)
+            if "ruido_estimado" in df.columns:
+                df.at[idx, "ruido_estimado"] = ruido_final
+
+            rgb = cv2.cvtColor(suave, cv2.COLOR_BGR2RGB)
+            hsv = cv2.cvtColor(suave, cv2.COLOR_BGR2HSV)
+            for k, nombre_col in enumerate(("r", "g", "b")):
+                if f"{nombre_col}_media" in df.columns:
+                    df.at[idx, f"{nombre_col}_media"] = float(rgb[:, :, k].mean())
+                if f"{nombre_col}_std" in df.columns:
+                    df.at[idx, f"{nombre_col}_std"] = float(rgb[:, :, k].std())
+            for k, nombre_col in enumerate(("h", "s", "v")):
+                if f"{nombre_col}_media" in df.columns:
+                    df.at[idx, f"{nombre_col}_media"] = float(hsv[:, :, k].mean())
+            if "tamano_bytes" in df.columns:
+                df.at[idx, "tamano_bytes"] = nueva.stat().st_size
 
         m_antes = float(np.mean(antes)) if antes else 0.0
         m_desp = float(np.mean(despues)) if despues else 0.0
 
         return ResultadoEtapa(
-            nombre=self.nombre, tema=self.tema, df=df, df_antes=df_antes,
+            nombre=self.nombre,
+            tema=self.tema,
+            df=df,
+            df_antes=df_antes,
             metricas={
                 "filas_afectadas": len(despues),
                 "ruido_antes": round(m_antes, 2),
                 "ruido_despues": round(m_desp, 2),
-                "filtro": filtro, "clahe": usar_clahe,
+                "filtro": filtro,
+                "clahe": usar_clahe,
                 "omitidas": omitidas,
             },
             mensaje=f"ruido {m_antes:.2f} â†’ {m_desp:.2f} ({len(despues)} imgs)",
@@ -3215,8 +4829,13 @@ class EtapaRedimensionado(EtapaImagen):
 
     @classmethod
     def _parametros_por_defecto(cls) -> dict:
-        return {"ancho": 224, "alto": 224, "modo": "recortar",
-                "formato": "JPEG", "calidad": 85}
+        return {
+            "ancho": 224,
+            "alto": 224,
+            "modo": "recortar",
+            "formato": "JPEG",
+            "calidad": 85,
+        }
 
     def aplicar(self, df: pd.DataFrame) -> ResultadoEtapa:
         from PIL import Image, ImageOps
@@ -3225,8 +4844,12 @@ class EtapaRedimensionado(EtapaImagen):
         df = df.copy()
         if "ruta" not in df.columns:
             return ResultadoEtapa(
-                nombre=self.nombre, tema=self.tema, df=df, df_antes=df_antes,
-                metricas={"filas_afectadas": 0}, mensaje="Sin columna 'ruta'",
+                nombre=self.nombre,
+                tema=self.tema,
+                df=df,
+                df_antes=df_antes,
+                metricas={"filas_afectadas": 0},
+                mensaje="Sin columna 'ruta'",
             )
 
         if "ruta_original" not in df.columns:
@@ -3265,18 +4888,34 @@ class EtapaRedimensionado(EtapaImagen):
                     im.save(nueva, "PNG", optimize=True)
             mb_despues += nueva.stat().st_size / (1024 * 1024)
             df.at[idx, "ruta"] = str(nueva)
+
+            # ActualizaciÃ³n de las columnas numÃ©ricas para la tabla de comparaciÃ³n
+            if "ancho" in df.columns:
+                df.at[idx, "ancho"] = w
+            if "alto" in df.columns:
+                df.at[idx, "alto"] = h
+            if "tamano_bytes" in df.columns:
+                df.at[idx, "tamano_bytes"] = nueva.stat().st_size
+
             procesadas += 1
 
         return ResultadoEtapa(
-            nombre=self.nombre, tema=self.tema, df=df, df_antes=df_antes,
+            nombre=self.nombre,
+            tema=self.tema,
+            df=df,
+            df_antes=df_antes,
             metricas={
                 "filas_afectadas": procesadas,
                 "mb_antes": round(mb_antes, 3),
                 "mb_despues": round(mb_despues, 3),
-                "formato": fmt, "calidad": calidad, "tamano": (w, h),
+                "formato": fmt,
+                "calidad": calidad,
+                "tamano": (w, h),
             },
-            mensaje=(f"{mb_antes:.1f} MB â†’ {mb_despues:.1f} MB "
-                     f"({procesadas} imgs, {omitidas} no encontradas)"),
+            mensaje=(
+                f"{mb_antes:.1f} MB â†’ {mb_despues:.1f} MB "
+                f"({procesadas} imgs, {omitidas} no encontradas)"
+            ),
         )
 === FILE: D:\Proyectos ML\Recolector de datos\src\limpieza\etapas\score_calidad.py ===
 from __future__ import annotations
@@ -4386,10 +6025,15 @@ class ServicioCaptura:
                 and f.stem.startswith(prefijo)
             )
         return conteo
+    
+    def nueva_sesion(self) -> str:
+        self._sesion = datetime.now().strftime("sesion_%Y%m%d_%H%M%S_%f")
+        return self._sesion
 
     @property
     def sesion(self) -> str:
         return self._sesion
+    
 === FILE: D:\Proyectos ML\Recolector de datos\src\servicios\captura_automatica.py ===
 from __future__ import annotations
 
@@ -4457,34 +6101,48 @@ class ServicioCapturaAutomatica:
             return None
 === FILE: D:\Proyectos ML\Recolector de datos\src\servicios\clasificacion\factory.py ===
 from pathlib import Path
+from typing import Callable
 
-from core.rutas import BASE_DIR
+from core.rutas import BASE_DIR, CLASES_VALIDAS
 from .interfaz import Clasificador
 from .nulo import ClasificadorNulo
 
 
 MODELO_DIR = BASE_DIR / "models"
-ETIQUETAS = ("carton", "papel", "tela")
+ETIQUETAS = CLASES_VALIDAS
+
+TAMANO_ENTRADA = 320
+
+RUTAS_MODELO: dict[str, Path] = {
+    "yolo": MODELO_DIR / "clasificador.pt",
+    "mobilenet": MODELO_DIR / "mobilenet_v3.pth",
+}
+
+
+def _crear_yolo(ruta: Path) -> Clasificador:
+    from .yolo import ClasificadorYOLO
+    return ClasificadorYOLO(ruta, ETIQUETAS, tamano_entrada=TAMANO_ENTRADA)
+
+
+def _crear_mobilenet(ruta: Path) -> Clasificador:
+    from .mobilenet import ClasificadorMobileNet
+    return ClasificadorMobileNet(ruta, ETIQUETAS)
+
+
+_FABRICAS: dict[str, Callable[[Path], Clasificador]] = {
+    "yolo": _crear_yolo,
+    "mobilenet": _crear_mobilenet,
+}
 
 
 def crear_clasificador(preferido: str = "yolo") -> Clasificador:
-    if preferido == "yolo":
-        ruta = MODELO_DIR / "clasificador.pt"
-        if ruta.exists():
-            try:
-                from .yolo import ClasificadorYOLO
-                return ClasificadorYOLO(ruta, ETIQUETAS)
-            except Exception as e:
-                print(f"[clasificador] YOLO no disponible: {e}")
-
-    if preferido == "mobilenet":
-        ruta = MODELO_DIR / "mobilenet_v3.pth"
-        if ruta.exists():
-            try:
-                from .mobilenet import ClasificadorMobileNet
-                return ClasificadorMobileNet(ruta, ETIQUETAS)
-            except Exception as e:
-                print(f"[clasificador] MobileNet no disponible: {e}")
+    ruta = RUTAS_MODELO.get(preferido)
+    fabrica = _FABRICAS.get(preferido)
+    if ruta is not None and fabrica is not None and ruta.exists():
+        try:
+            return fabrica(ruta)
+        except Exception as e:
+            print(f"[clasificador] {preferido} no disponible: {e}")
 
     return ClasificadorNulo()
 === FILE: D:\Proyectos ML\Recolector de datos\src\servicios\clasificacion\interfaz.py ===
@@ -4516,27 +6174,24 @@ from torchvision import models, transforms
 from PIL import Image
 
 from .interfaz import Clasificador, Prediccion
+from .factory import TAMANO_ENTRADA
 
 
 class ClasificadorMobileNet(Clasificador):
-    """MobileNetV3 con pesos fine-tuneados a 3 clases.
-
-    pip install torch torchvision
-    """
-
     def __init__(self, ruta_pesos, etiquetas: tuple[str, ...]):
         self._etiquetas = etiquetas
         self._device = torch.device("cpu")
 
         modelo = models.mobilenet_v3_small(weights=None)
-        modelo.classifier[-1] = nn.Linear(modelo.classifier[-1].in_features, len(etiquetas))
+        modelo.classifier[-1] = nn.Linear(
+            modelo.classifier[-1].in_features, len(etiquetas))
         estado = torch.load(str(ruta_pesos), map_location=self._device)
         modelo.load_state_dict(estado)
         modelo.eval()
         self._modelo = modelo.to(self._device)
 
         self._prep = transforms.Compose([
-            transforms.Resize((224, 224)),
+            transforms.Resize((TAMANO_ENTRADA, TAMANO_ENTRADA)),
             transforms.ToTensor(),
             transforms.Normalize(mean=[0.485, 0.456, 0.406],
                                  std=[0.229, 0.224, 0.225]),
@@ -4727,7 +6382,8 @@ class ServicioExtraccionCaracteristicas:
                 continue
             meta = pd.DataFrame([r.a_dict() for r in regs])
             cols = ["archivo", "licencia", "origen", "consentimiento",
-                    "anonimizado", "sesion", "fuente"]
+                    "anonimizado", "sesion", "fuente",
+                    "fecha_captura", "hora_captura"]
             return df.merge(meta[cols].drop_duplicates("archivo"),
                             on="archivo", how="left")
         return df
@@ -5369,12 +7025,16 @@ from controladores.controlador_captura import ControladorCaptura
 from controladores.controlador_validacion import ControladorValidacion
 from controladores.controlador_splits import ControladorSplits
 from controladores.controlador_preprocesamiento import ControladorPreprocesamiento
+from controladores.controlador_entrenamiento import ControladorEntrenamiento
 
 from ui.vista_captura import VistaCaptura
 from ui.vista_validacion import VistaValidacion
 from ui.vista_analisis import VistaAnalisis
 from ui.vista_splits import VistaSplits
 from ui.vista_preprocesamiento import VistaPreprocesamiento
+from ui.vista_entrenamiento import VistaEntrenamiento
+from ui.vista_dashboard import VistaDashboard
+
 
 
 class VentanaPrincipal(QMainWindow):
@@ -5407,15 +7067,24 @@ class VentanaPrincipal(QMainWindow):
 
         layout.addLayout(header)
 
-        sub = QLabel("Captura, validaciÃ³n, preprocesamiento, anÃ¡lisis y splits")
+        sub = QLabel(
+            "Captura, validaciÃ³n, preprocesamiento, anÃ¡lisis, splits "
+            "y entrenamiento"
+        )
         sub.setObjectName("subtitulo")
         layout.addWidget(sub)
 
         tabs = QTabWidget()
         tabs.setDocumentMode(True)
-        
-        self._vista_captura = VistaCaptura(ControladorCaptura())
-        
+
+        ctrl_captura = ControladorCaptura()
+        self._vista_captura = VistaCaptura(ctrl_captura)
+        self._vista_entrenamiento = VistaEntrenamiento(
+            ControladorEntrenamiento(
+                al_instalar_modelo=ctrl_captura.recargar_modelo
+            )
+        )
+
         tabs.addTab(self._vista_captura, "Captura")
         tabs.addTab(VistaValidacion(ControladorValidacion()), "ValidaciÃ³n")
         self._vista_pre = VistaPreprocesamiento(ControladorPreprocesamiento())
@@ -5424,8 +7093,12 @@ class VentanaPrincipal(QMainWindow):
         )
         tabs.addTab(self._vista_pre, "Preprocesamiento")
         tabs.addTab(self._vista_analisis, "AnÃ¡lisis")
+        self._vista_dash = VistaDashboard()
+        self._vista_analisis.resultado_listo.connect(self._vista_dash.cargar)
+        tabs.addTab(self._vista_dash, "Dashboard")
         tabs.addTab(VistaSplits(ControladorSplits()), "Splits")
-        
+        tabs.addTab(self._vista_entrenamiento, "Entrenamiento")
+
         layout.addWidget(tabs, stretch=1)
 
         self.setCentralWidget(central)
@@ -5439,8 +7112,9 @@ class VentanaPrincipal(QMainWindow):
         )
         if resp == QMessageBox.Yes:
             self.close()
-            
+
     def closeEvent(self, event) -> None:
+        self._vista_entrenamiento.close()
         self._vista_captura.close()
         self._vista_analisis.close()
         super().closeEvent(event)
@@ -5501,6 +7175,7 @@ class _WorkerPipeline(QThread):
 
 
 class VistaAnalisis(QWidget):
+    resultado_listo = pyqtSignal(object, object) 
     def __init__(self, config_etapas=None, parent=None):
         super().__init__(parent)
         self._config_etapas = config_etapas
@@ -5678,6 +7353,7 @@ class VistaAnalisis(QWidget):
         )
         self._btn_exportar.setEnabled(True)
         self._tabs.setCurrentWidget(self._grafica)
+        self.resultado_listo.emit(resultado, self._raiz)    
 
     def _al_error(self, mensaje: str) -> None:
         self._consola.log(mensaje, "error")
@@ -6415,6 +8091,453 @@ class VistaCaptura(QWidget):
             pass
         time.sleep(0.3)
         super().closeEvent(event)
+=== FILE: D:\Proyectos ML\Recolector de datos\src\ui\vista_dashboard.py ===
+from __future__ import annotations
+
+from pathlib import Path
+
+from PyQt5.QtCore import QThread, QUrl, pyqtSignal
+from PyQt5.QtWebEngineWidgets import QWebEngineView
+from PyQt5.QtWidgets import (QFileDialog, QHBoxLayout, QLabel, QMessageBox,
+                             QPushButton, QVBoxLayout, QWidget)
+
+from analisis.dashboard import construir_dashboard, generar_corpus
+from core.rutas import DATA_DIR
+from entrenamiento.tipos import REPORTE_JSON
+
+DESTINO = DATA_DIR / "dashboard"
+VACIO = ("<body style='background:#11111b;color:#a6adc8;font-family:Segoe UI;"
+         "display:grid;place-items:center;height:90vh'>"
+         "<div style='text-align:center'><h2 style='color:#89b4fa'>Dashboard</h2>"
+         "Ejecuta un anÃ¡lisis en la pestaÃ±a <b>AnÃ¡lisis</b> para generarlo.</div></body>")
+
+
+class _Worker(QThread):
+    listo = pyqtSignal(str)
+    error = pyqtSignal(str)
+
+    def __init__(self, df, raiz, parent=None):
+        super().__init__(parent)
+        self._df, self._raiz = df, raiz
+
+    def run(self):
+        try:
+            self.listo.emit(str(construir_dashboard(self._df, self._raiz, DESTINO, REPORTE_JSON)))
+        except Exception as e:
+            self.error.emit(f"{type(e).__name__}: {e}")
+
+
+class VistaDashboard(QWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._df = None
+        self._worker = None
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(18, 18, 18, 18)
+        fila = QHBoxLayout()
+        self._lbl = QLabel("Sin datos")
+        self._lbl.setObjectName("subtitulo")
+        self._btn = QPushButton("Generar corpusâ€¦")
+        self._btn.setObjectName("exito")
+        self._btn.setEnabled(False)
+        self._btn.clicked.connect(self._corpus)
+        fila.addWidget(self._lbl, 1)
+        fila.addWidget(self._btn)
+        lay.addLayout(fila)
+        self._web = QWebEngineView()
+        self._web.setHtml(VACIO)
+        lay.addWidget(self._web, 1)
+
+    def cargar(self, resultado, raiz) -> None:
+        self._df = resultado.limpio if not resultado.limpio.empty else resultado.crudo
+        self._lbl.setText("Generando dashboardâ€¦")
+        self._worker = _Worker(self._df.copy(), raiz, self)
+        self._worker.listo.connect(self._mostrar)
+        self._worker.error.connect(lambda m: (self._lbl.setText("Error"),
+                                              QMessageBox.critical(self, "Dashboard", m)))
+        self._worker.start()
+
+    def _mostrar(self, ruta: str) -> None:
+        self._web.load(QUrl.fromLocalFile(ruta))
+        self._lbl.setText(f"{len(self._df)} imÃ¡genes")
+        self._btn.setEnabled(True)
+
+    def _corpus(self) -> None:
+        carpeta = QFileDialog.getExistingDirectory(self, "Carpeta destino del corpus")
+        if carpeta:
+            out = generar_corpus(self._df, Path(carpeta) / "corpus_residuos")
+            QMessageBox.information(self, "Corpus", f"Corpus generado en:\n{out}")
+=== FILE: D:\Proyectos ML\Recolector de datos\src\ui\vista_entrenamiento.py ===
+from __future__ import annotations
+
+import traceback
+from typing import Optional
+
+import torch
+
+from PyQt5.QtCore import QThread, pyqtSignal
+from PyQt5.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QDoubleSpinBox,
+    QFormLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMessageBox,
+    QProgressBar,
+    QPushButton,
+    QScrollArea,
+    QSpinBox,
+    QVBoxLayout,
+    QWidget,
+)
+
+from controladores.controlador_entrenamiento import ControladorEntrenamiento
+from entrenamiento.tipos import (
+    ConfigEntrenamiento,
+    EntrenamientoCancelado,
+    ResultadoEntrenamiento,
+)
+from ui.widgets.consola import Consola
+from ui.widgets.tabla_datos import TablaDatos
+from ui.widgets.tarjeta import Tarjeta
+
+
+class _Worker(QThread):
+    log = pyqtSignal(str, str)
+    progreso = pyqtSignal(float, str)
+    terminado = pyqtSignal(object)
+    cancelado = pyqtSignal()
+    error = pyqtSignal(str)
+
+    def __init__(self, controlador, cfg: ConfigEntrenamiento, parent=None):
+        super().__init__(parent)
+        self._ctrl = controlador
+        self._cfg = cfg
+
+    def run(self) -> None:
+        try:
+            resultado = self._ctrl.ejecutar(
+                self._cfg,
+                al_log=lambda mensaje, nivel="": self.log.emit(mensaje, nivel),
+                al_progreso=self.progreso.emit,
+            )
+            self.terminado.emit(resultado)
+        except EntrenamientoCancelado:
+            self.cancelado.emit()
+        except Exception as e:
+            traceback.print_exc()
+            self.error.emit(f"{type(e).__name__}: {e}")
+
+
+class VistaEntrenamiento(QWidget):
+    def __init__(self, controlador: ControladorEntrenamiento, parent=None):
+        super().__init__(parent)
+        self._ctrl = controlador
+        self._worker: Optional[_Worker] = None
+        self._cfg_actual: Optional[ConfigEntrenamiento] = None
+        self._chk_fuentes: dict[str, QCheckBox] = {}
+        self._widgets_param: dict[str, QWidget] = {}
+        self._construir_ui()
+        self._aplicar_parametros_modelo()
+
+    # ConstrucciÃ³n de la interfaz
+    def _construir_ui(self) -> None:
+        scroll = QScrollArea(self)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QScrollArea.NoFrame)
+
+        contenido = QWidget()
+        layout = QVBoxLayout(contenido)
+        layout.setContentsMargins(18, 18, 18, 18)
+        layout.setSpacing(12)
+
+        titulo = QLabel("Entrenamiento del clasificador")
+        titulo.setObjectName("titulo")
+        sub = QLabel(
+            "Arma el dataset (validaciÃ³n, limpieza, deduplicado y divisiÃ³n "
+            "train/val/test), entrena y deja el modelo listo para Captura."
+        )
+        sub.setObjectName("subtitulo")
+        sub.setWordWrap(True)
+        layout.addWidget(titulo)
+        layout.addWidget(sub)
+
+        defecto = self._ctrl.config_por_defecto()
+        fila = QHBoxLayout()
+        fila.setSpacing(12)
+        fila.addWidget(self._grupo_datos(defecto), stretch=1)
+        fila.addWidget(self._grupo_modelo(defecto), stretch=1)
+        layout.addLayout(fila)
+
+        layout.addLayout(self._fila_acciones())
+
+        self._lbl_estado = QLabel("Listo.")
+        self._barra = QProgressBar()
+        self._barra.setRange(0, 1000)
+        self._barra.setValue(0)
+        layout.addWidget(self._lbl_estado)
+        layout.addWidget(self._barra)
+
+        layout.addLayout(self._fila_kpis())
+
+        self._tabla = TablaDatos()
+        self._tabla.setMaximumHeight(150)
+        layout.addWidget(self._tabla)
+
+        grupo = QGroupBox("Registro")
+        gl = QVBoxLayout(grupo)
+        self._consola = Consola()
+        self._consola.setMinimumHeight(220)
+        gl.addWidget(self._consola)
+        layout.addWidget(grupo, stretch=1)
+
+        scroll.setWidget(contenido)
+        raiz = QVBoxLayout(self)
+        raiz.setContentsMargins(0, 0, 0, 0)
+        raiz.addWidget(scroll)
+
+    def _grupo_datos(self, d: ConfigEntrenamiento) -> QGroupBox:
+        grupo = QGroupBox("Datos")
+        lay = QVBoxLayout(grupo)
+        for clave, etiqueta in self._ctrl.fuentes().items():
+            chk = QCheckBox(etiqueta)
+            chk.setChecked(clave in d.fuentes)
+            self._chk_fuentes[clave] = chk
+            lay.addWidget(chk)
+
+        self._chk_limpieza = QCheckBox("Limpieza de ruido (etapa 2.1) por clase")
+        self._chk_limpieza.setChecked(d.limpieza)
+        self._chk_calidad = QCheckBox(
+            "Filtrar por calidad (brillo, nitidez, ruido, tamaÃ±o)")
+        self._chk_calidad.setChecked(d.calidad)
+        self._chk_solo = QCheckBox("Solo preparar el dataset (no entrenar)")
+        self._chk_solo.setChecked(d.solo_dataset)
+        for chk in (self._chk_limpieza, self._chk_calidad, self._chk_solo):
+            lay.addWidget(chk)
+        lay.addStretch()
+        return grupo
+
+    def _grupo_modelo(self, d: ConfigEntrenamiento) -> QGroupBox:
+        grupo = QGroupBox("Modelo")
+        form = QFormLayout(grupo)
+
+        self._combo_modelo = QComboBox()
+        for clave, etiqueta in self._ctrl.modelos().items():
+            self._combo_modelo.addItem(etiqueta, clave)
+        idx = self._combo_modelo.findData(d.modelo)
+        if idx >= 0:
+            self._combo_modelo.setCurrentIndex(idx)
+        self._combo_modelo.currentIndexChanged.connect(
+            self._aplicar_parametros_modelo)
+        form.addRow("Modelo:", self._combo_modelo)
+
+        self._sp_epochs = QSpinBox()
+        self._sp_epochs.setRange(1, 1000)
+        self._sp_epochs.setValue(d.epochs)
+        form.addRow("Ã‰pocas:", self._sp_epochs)
+
+        self._sp_batch = QSpinBox()
+        self._sp_batch.setRange(1, 512)
+        self._sp_batch.setValue(d.batch)
+        form.addRow("Batch:", self._sp_batch)
+
+        self._sp_lr = QDoubleSpinBox()
+        self._sp_lr.setDecimals(6)
+        self._sp_lr.setRange(1e-6, 1.0)
+        self._sp_lr.setSingleStep(1e-4)
+        self._sp_lr.setValue(d.lr)
+        self._widgets_param["lr"] = self._sp_lr
+        form.addRow("Learning rate:", self._sp_lr)
+
+        self._in_base = QLineEdit(d.base_yolo)
+        self._in_base.setToolTip(
+            "Pesos base de YOLO (se descargan la primera vez; requiere internet)")
+        self._widgets_param["base_yolo"] = self._in_base
+        form.addRow("Pesos base:", self._in_base)
+
+        self._sp_workers = QSpinBox()
+        self._sp_workers.setRange(0, 16)
+        self._sp_workers.setValue(d.workers)
+        self._sp_workers.setToolTip(
+            "En Windows 0 es lo mÃ¡s estable dentro de la aplicaciÃ³n")
+        form.addRow("Workers:", self._sp_workers)
+
+        self._combo_device = QComboBox()
+        self._combo_device.addItems(["auto", "cpu", "0"])
+        self._combo_device.setCurrentText(d.device)
+        form.addRow("Dispositivo:", self._combo_device)
+        return grupo
+
+    def _fila_acciones(self) -> QHBoxLayout:
+        fila = QHBoxLayout()
+        fila.setSpacing(8)
+        self._btn_entrenar = QPushButton("â–¶ Entrenar")
+        self._btn_entrenar.setObjectName("exito")
+        self._btn_entrenar.clicked.connect(self._entrenar)
+
+        self._btn_cancelar = QPushButton("â–  Cancelar")
+        self._btn_cancelar.setObjectName("peligro")
+        self._btn_cancelar.setEnabled(False)
+        self._btn_cancelar.clicked.connect(self._cancelar)
+
+        self._btn_recargar = QPushButton("â†» Recargar modelo en Captura")
+        self._btn_recargar.setToolTip(
+            "Ãšsalo si entrenaste fuera de la app (por terminal)")
+        self._btn_recargar.clicked.connect(self._recargar)
+
+        for b in (self._btn_entrenar, self._btn_cancelar, self._btn_recargar):
+            fila.addWidget(b)
+        fila.addStretch()
+        return fila
+
+    def _fila_kpis(self) -> QHBoxLayout:
+        fila = QHBoxLayout()
+        self._kpi_total = Tarjeta("ImÃ¡genes", variante="metrica")
+        self._kpi_train = Tarjeta("Train", variante="metrica")
+        self._kpi_val = Tarjeta("Val", variante="metrica")
+        self._kpi_test = Tarjeta("Test", variante="metrica")
+        self._kpi_exactitud = Tarjeta("Exactitud en test", variante="metrica")
+        for k in (self._kpi_total, self._kpi_train, self._kpi_val,
+                  self._kpi_test, self._kpi_exactitud):
+            fila.addWidget(k)
+        return fila
+
+    # ConfiguraciÃ³n
+    def _aplicar_parametros_modelo(self) -> None:
+        clave = self._combo_modelo.currentData()
+        if clave is None:
+            return
+        usados = self._ctrl.parametros_de(clave)
+        for nombre, widget in self._widgets_param.items():
+            widget.setEnabled(nombre in usados)
+
+    def _leer_config(self) -> ConfigEntrenamiento:
+        defecto = self._ctrl.config_por_defecto()
+        return ConfigEntrenamiento(
+            fuentes=tuple(c for c, chk in self._chk_fuentes.items()
+                          if chk.isChecked()),
+            modelo=self._combo_modelo.currentData(),
+            base_yolo=self._in_base.text().strip() or defecto.base_yolo,
+            epochs=self._sp_epochs.value(),
+            batch=self._sp_batch.value(),
+            lr=self._sp_lr.value(),
+            workers=self._sp_workers.value(),
+            device=self._combo_device.currentText(),
+            limpieza=self._chk_limpieza.isChecked(),
+            calidad=self._chk_calidad.isChecked(),
+            solo_dataset=self._chk_solo.isChecked(),
+        )
+
+    def _ocupado(self, si: bool) -> None:
+        self._btn_entrenar.setEnabled(not si)
+        self._btn_recargar.setEnabled(not si)
+        self._btn_cancelar.setEnabled(si)
+        for chk in self._chk_fuentes.values():
+            chk.setEnabled(not si)
+        for w in (self._chk_limpieza, self._chk_calidad, self._chk_solo,
+                  self._combo_modelo, self._sp_epochs, self._sp_batch,
+                  self._sp_workers, self._combo_device):
+            w.setEnabled(not si)
+        if si:
+            for w in self._widgets_param.values():
+                w.setEnabled(False)
+        else:
+            self._aplicar_parametros_modelo()
+
+    # Acciones
+    def _entrenar(self) -> None:
+        if self._worker is not None and self._worker.isRunning():
+            return
+        try:
+            cfg = self._leer_config()
+        except ValueError as e:
+            QMessageBox.warning(self, "ConfiguraciÃ³n invÃ¡lida", str(e))
+            return
+
+        self._cfg_actual = cfg
+        self._ocupado(True)
+        self._barra.setValue(0)
+        self._lbl_estado.setText("Iniciandoâ€¦")
+        self._consola.log("â”€" * 50)
+        self._consola.log(
+            f"Modelo: {self._combo_modelo.currentText()} Â· "
+            f"fuentes: {', '.join(cfg.fuentes)}"
+            + (" Â· solo dataset" if cfg.solo_dataset else ""))
+
+        self._worker = _Worker(self._ctrl, cfg, self)
+        self._worker.log.connect(self._consola.log)
+        self._worker.progreso.connect(self._al_progreso)
+        self._worker.terminado.connect(self._al_terminar)
+        self._worker.cancelado.connect(self._al_cancelar)
+        self._worker.error.connect(self._al_error)
+        self._worker.finished.connect(lambda: self._ocupado(False))
+        self._worker.start()
+
+    def _cancelar(self) -> None:
+        self._ctrl.cancelar()
+        self._btn_cancelar.setEnabled(False)
+        self._consola.log(
+            "Cancelandoâ€¦ (se detiene al terminar el paso actual)", "warn")
+
+    def _recargar(self) -> None:
+        clave = self._combo_modelo.currentData()
+        if self._ctrl.recargar_modelo(clave):
+            self._consola.log("Captura recargÃ³ el modelo.", "ok")
+        else:
+            self._consola.log(
+                "No se encontrÃ³ un modelo entrenado para recargar.", "warn")
+
+    # SeÃ±ales del hilo
+    def _al_progreso(self, fraccion: float, texto: str) -> None:
+        self._barra.setValue(int(fraccion * 1000))
+        self._lbl_estado.setText(texto)
+
+    def _al_terminar(self, resultado: ResultadoEntrenamiento) -> None:
+        self._pintar(resultado)
+        self._barra.setValue(1000)
+        if not resultado.instalado:
+            self._lbl_estado.setText("Dataset listo.")
+            return
+
+        self._lbl_estado.setText("Entrenamiento completado.")
+        self._consola.log(f"Modelo instalado en {resultado.ruta_modelo}", "ok")
+        if self._ctrl.aplicar_resultado(resultado):
+            self._consola.log("La pestaÃ±a Captura ya usa el modelo nuevo.", "ok")
+        else:
+            self._consola.log(
+                "El modelo se guardÃ³ pero Captura no pudo cargarlo; "
+                "revisa la consola de la terminal.", "warn")
+
+    def _al_cancelar(self) -> None:
+        self._lbl_estado.setText("Cancelado.")
+        self._barra.setValue(0)
+        self._consola.log(
+            "Entrenamiento cancelado. No se instalÃ³ ningÃºn modelo.", "warn")
+
+    def _al_error(self, mensaje: str) -> None:
+        self._lbl_estado.setText("Error.")
+        self._consola.log(mensaje, "error")
+        QMessageBox.critical(self, "Error de entrenamiento", mensaje)
+
+    def _pintar(self, r: ResultadoEntrenamiento) -> None:
+        por_split = r.dataset["split"].value_counts()
+        self._kpi_total.actualizar(len(r.dataset))
+        self._kpi_train.actualizar(int(por_split.get("train", 0)))
+        self._kpi_val.actualizar(int(por_split.get("val", 0)))
+        self._kpi_test.actualizar(int(por_split.get("test", 0)))
+        exactitud = r.metricas.get("exactitud_test")
+        self._kpi_exactitud.actualizar(
+            f"{exactitud * 100:.1f}%" if exactitud is not None else "â€”")
+        self._tabla.cargar(r.conteo.reset_index())
+
+    def closeEvent(self, event) -> None:
+        if self._worker is not None and self._worker.isRunning():
+            self._ctrl.cancelar()
+            self._worker.wait(15000)
+        super().closeEvent(event)
 === FILE: D:\Proyectos ML\Recolector de datos\src\ui\vista_preprocesamiento.py ===
 from __future__ import annotations
 
@@ -6423,8 +8546,18 @@ from pathlib import Path
 import pandas as pd
 from PyQt5.QtCore import QThread, pyqtSignal
 from PyQt5.QtWidgets import (
-    QDialog, QFileDialog, QGroupBox, QHBoxLayout, QLabel, QMessageBox,
-    QProgressBar, QPushButton, QScrollArea, QTabWidget, QVBoxLayout, QWidget,
+    QDialog,
+    QFileDialog,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QMessageBox,
+    QProgressBar,
+    QPushButton,
+    QScrollArea,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
 )
 
 from limpieza.registro import registro_etapas
@@ -6435,8 +8568,11 @@ from ui.widgets.tarjeta import TarjetaEtapa
 GRUPOS = {
     "Fundamentos": ["legal", "texto"],
     "Estructurados": [
-        "limpieza", "correlacion", "score_calidad",
-        "normalizacion", "discretizacion",
+        "limpieza",
+        "correlacion",
+        "score_calidad",
+        "normalizacion",
+        "discretizacion",
     ],
     "No estructurados": ["redimensionado", "mejora", "caracteristicas"],
 }
@@ -6458,8 +8594,9 @@ class _Tarea(QThread):
 
 
 class _DialogoAntesDespues(QDialog):
-    def __init__(self, titulo: str, antes: pd.DataFrame,
-                 despues: pd.DataFrame, parent=None):
+    def __init__(
+        self, titulo: str, antes: pd.DataFrame, despues: pd.DataFrame, parent=None
+    ):
         super().__init__(parent)
         self.setWindowTitle(titulo)
         self.resize(1100, 600)
@@ -6599,27 +8736,25 @@ class VistaPreprocesamiento(QWidget):
         if self.controlador.tiene_datos():
             return True
         QMessageBox.information(
-            self, "Falta la carpeta",
+            self,
+            "Falta la carpeta",
             "Primero elige una carpeta con imÃ¡genes (paso 1).",
         )
         return False
 
     def _elegir_carpeta(self) -> None:
-        ruta = QFileDialog.getExistingDirectory(
-            self, "Selecciona carpeta con imÃ¡genes"
-        )
+        ruta = QFileDialog.getExistingDirectory(self, "Selecciona carpeta con imÃ¡genes")
         if ruta:
             self._lanzar(
                 lambda: self.controlador.cargar_carpeta(Path(ruta)),
-                self._carpeta_cargada, f"Leyendo imÃ¡genes de {ruta}â€¦",
+                self._carpeta_cargada,
+                f"Leyendo imÃ¡genes de {ruta}â€¦",
             )
 
     def _carpeta_cargada(self, n: int) -> None:
         self._lbl_ruta.setText(str(self.controlador.raiz))
         self._btn_todo.setToolTip("")
-        self._consola.log(
-            f"{n} imÃ¡genes leÃ­das.", "ok" if n else "warn"
-        )
+        self._consola.log(f"{n} imÃ¡genes leÃ­das.", "ok" if n else "warn")
 
     def _ejecutar_una(self, clave: str) -> None:
         if not self._hay_datos():
@@ -6627,7 +8762,8 @@ class VistaPreprocesamiento(QWidget):
         self._sincronizar()
         self._lanzar(
             lambda: self.controlador.ejecutar_solo(clave),
-            lambda r: self._mostrar_una(clave, r), f"Ejecutando {clave}â€¦",
+            lambda r: self._mostrar_una(clave, r),
+            f"Ejecutando {clave}â€¦",
         )
 
     def _ver(self, clave: str) -> None:
@@ -6637,13 +8773,15 @@ class VistaPreprocesamiento(QWidget):
 
         def listo(res):
             self._mostrar_una(clave, res)
-            antes = res.df_antes if res.df_antes is not None else res.df
+            antes = res.df_antes.copy() if res.df_antes is not None else res.df.copy()
+            despues = res.df.copy()
             _DialogoAntesDespues(
-                f"{res.tema} {res.nombre}", antes, res.df, self
+                f"{res.tema} {res.nombre}", antes, despues, self
             ).exec_()
 
         self._lanzar(
-            lambda: self.controlador.ejecutar_solo(clave), listo,
+            lambda: self.controlador.ejecutar_solo(clave),
+            listo,
             f"Calculando antes/despuÃ©s de {clave}â€¦",
         )
 
@@ -6656,7 +8794,8 @@ class VistaPreprocesamiento(QWidget):
             return
         self._sincronizar()
         self._lanzar(
-            self.controlador.ejecutar_todo, self._todo_listo,
+            self.controlador.ejecutar_todo,
+            self._todo_listo,
             "Ejecutando etapas activasâ€¦",
         )
 
@@ -7114,10 +9253,10 @@ from PyQt5.QtWidgets import (
 
 class TablaDatos(QTableWidget):
 
-    COLOR_ENTEROS = QColor("#a6e3a1")   # verde
-    COLOR_FLOTANTES = QColor("#89b4fa") # azul
-    COLOR_TEXTO = QColor("#cdd6f4")     # texto base
-    COLOR_NULO = QColor("#6c7086")      # gris para NaN
+    COLOR_ENTEROS = QColor("#a6e3a1")  # verde
+    COLOR_FLOTANTES = QColor("#89b4fa")  # azul
+    COLOR_TEXTO = QColor("#cdd6f4")  # texto base
+    COLOR_NULO = QColor("#6c7086")  # gris para NaN
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -7127,9 +9266,7 @@ class TablaDatos(QTableWidget):
         self.setAlternatingRowColors(True)
         self.setShowGrid(False)
         self.verticalHeader().setVisible(False)
-        self.horizontalHeader().setSectionResizeMode(
-            QHeaderView.ResizeToContents
-        )
+        self.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
         self.horizontalHeader().setStretchLastSection(True)
         self.setWordWrap(False)
 
@@ -7158,7 +9295,17 @@ class TablaDatos(QTableWidget):
         else:
             item.setTextAlignment(Qt.AlignLeft | Qt.AlignVCenter)
 
-        if pd.isna(valor):
+        try:
+            es_nulo = pd.isna(valor)
+            if (
+                hasattr(es_nulo, "__len__")
+                or str(type(es_nulo)) == "<class 'numpy.ndarray'>"
+            ):
+                es_nulo = False
+        except (ValueError, TypeError):
+            es_nulo = False
+
+        if es_nulo:
             item.setForeground(self.COLOR_NULO)
         elif isinstance(valor, bool):
             item.setForeground(self.COLOR_TEXTO)
@@ -7173,8 +9320,20 @@ class TablaDatos(QTableWidget):
 
     @staticmethod
     def _formatear(valor) -> str:
-        if pd.isna(valor):
-            return "â€”"
+        if isinstance(valor, (list, tuple, dict)) or (
+            hasattr(valor, "__len__") and not isinstance(valor, str)
+        ):
+            try:
+                return str(valor)
+            except:
+                pass
+
+        try:
+            if pd.isna(valor):
+                return "â€”"
+        except (ValueError, TypeError):
+            return str(valor)
+
         if isinstance(valor, bool):
             return "sÃ­" if valor else "no"
         if isinstance(valor, float):

@@ -32,6 +32,7 @@ class ControladorCaptura:
         self._captura = ServicioCaptura(
             self._repo, METADATA_CAPTURAS, camara="webcam_0"
         )
+        self._modelo_preferido = modelo_preferido
         self._clasificacion = ServicioClasificacion(
             crear_clasificador(modelo_preferido)
         )
@@ -56,6 +57,16 @@ class ControladorCaptura:
         self._clasificacion.reset()
 
     def tiene_modelo(self) -> bool:
+        return self._clasificacion.tiene_modelo
+
+    def recargar_modelo(self, modelo: Optional[str] = None) -> bool:
+        if modelo:
+            self._modelo_preferido = modelo
+        self._clasificacion = ServicioClasificacion(
+            crear_clasificador(self._modelo_preferido)
+        )
+        print(f"[CTRL] recargar_modelo({self._modelo_preferido!r}) → "
+              f"{self._clasificacion.tiene_modelo}")
         return self._clasificacion.tiene_modelo
 
     def habilitar_auto(

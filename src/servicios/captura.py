@@ -108,7 +108,12 @@ class ServicioCaptura:
                 and f.stem.startswith(prefijo)
             )
         return conteo
+    
+    def nueva_sesion(self) -> str:
+        self._sesion = datetime.now().strftime("sesion_%Y%m%d_%H%M%S_%f")
+        return self._sesion
 
     @property
     def sesion(self) -> str:
         return self._sesion
+    

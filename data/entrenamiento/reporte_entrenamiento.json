@@ -1,0 +1,46 @@
+{
+  "fecha": "2026-11-22T16:59:05",
+  "config": {
+    "fuentes": [
+      "publico",
+      "capturas"
+    ],
+    "modelo": "yolo",
+    "base_yolo": "yolov8n-cls.pt",
+    "epochs": 30,
+    "batch": 32,
+    "lr": 0.0003,
+    "workers": 0,
+    "device": "auto",
+    "semilla": 42,
+    "ratios": [
+      0.7,
+      0.15,
+      0.15
+    ],
+    "limpieza": true,
+    "calidad": false,
+    "solo_dataset": false
+  },
+  "conteo": {
+    "train": {
+      "carton": 317,
+      "papel": 348,
+      "tela": 216
+    },
+    "val": {
+      "carton": 68,
+      "papel": 75,
+      "tela": 47
+    },
+    "test": {
+      "carton": 68,
+      "papel": 75,
+      "tela": 46
+    }
+  },
+  "metricas": {
+    "exactitud_test": 0.9629629850387573
+  },
+  "modelo_instalado": "D:\\Proyectos ML\\Recolector de datos\\models\\clasificador.pt"
+}

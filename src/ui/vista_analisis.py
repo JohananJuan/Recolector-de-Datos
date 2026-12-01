@@ -54,6 +54,7 @@ class _WorkerPipeline(QThread):
 
 
 class VistaAnalisis(QWidget):
+    resultado_listo = pyqtSignal(object, object) 
     def __init__(self, config_etapas=None, parent=None):
         super().__init__(parent)
         self._config_etapas = config_etapas
@@ -231,6 +232,7 @@ class VistaAnalisis(QWidget):
         )
         self._btn_exportar.setEnabled(True)
         self._tabs.setCurrentWidget(self._grafica)
+        self.resultado_listo.emit(resultado, self._raiz)    
 
     def _al_error(self, mensaje: str) -> None:
         self._consola.log(mensaje, "error")

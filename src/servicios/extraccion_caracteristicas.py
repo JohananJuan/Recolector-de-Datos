@@ -46,7 +46,8 @@ class ServicioExtraccionCaracteristicas:
                 continue
             meta = pd.DataFrame([r.a_dict() for r in regs])
             cols = ["archivo", "licencia", "origen", "consentimiento",
-                    "anonimizado", "sesion", "fuente"]
+                    "anonimizado", "sesion", "fuente",
+                    "fecha_captura", "hora_captura"]
             return df.merge(meta[cols].drop_duplicates("archivo"),
                             on="archivo", how="left")
         return df
