@@ -213,7 +213,7 @@ class DetectorAnomalias:
         return salida
 
 def preparar_contexto(df: pd.DataFrame, raiz: Path, reporte_json: Path | None,
-                      detector: DetectorAnomalias) -> Contexto:
+                    detector: DetectorAnomalias) -> Contexto:
     df = df.reset_index(drop=True)
     feats = [c for c in FEATS if c in df and df[c].notna().any()]
     if feats:

@@ -1,0 +1,31 @@
+{
+  "version": "1.0.0",
+  "generado": "2026-12-04T19:47:28",
+  "n_imagenes": 1254,
+  "clases": {
+    "papel": 494,
+    "carton": 449,
+    "tela": 311
+  },
+  "columnas": [
+    "archivo",
+    "clase",
+    "ruta",
+    "sesion",
+    "fuente",
+    "licencia",
+    "origen",
+    "consentimiento",
+    "brillo_medio",
+    "contraste_rms",
+    "varianza_laplaciano",
+    "ruido_estimado",
+    "colorido",
+    "hist_entropia",
+    "saturacion_media",
+    "densidad_bordes",
+    "gradiente_medio",
+    "wb_ratio_rg",
+    "wb_ratio_bg"
+  ]
+}
